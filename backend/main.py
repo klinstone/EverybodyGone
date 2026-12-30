@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import (
-    BackgroundTasks,
     FastAPI,
     HTTPException,
     Query,
@@ -19,9 +18,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from backend.config import get_settings
 from backend.db import Database
 from backend.llm_client import StructuredLLMClient
-from backend.models import Difficulty, Gender, PlayerSkills, Season
+from backend.models import Gender, PlayerSkills
 from backend.room_manager import (
     ConflictError,
+    DEFAULT_COUNTDOWN_SECONDS,
     InvalidActionError,
     RoleType,
     RoomError,
@@ -43,10 +43,8 @@ class _ReqModel(BaseModel):
 
 
 class CreateRoomRequest(_ReqModel):
-    start_hour: int = Field(default=17, ge=0, le=23)
-    season: Season = "summer"
+    start_datetime: str | None = None
     region: str = "Томская область"
-    difficulty: Difficulty = "realistic"
     max_turns: int = Field(default=15, ge=1, le=100)
     pvp_enabled: bool = True
 
@@ -55,7 +53,6 @@ class JoinRoomRequest(_ReqModel):
     name: str
     age: int | None = None
     gender: Gender | None = None
-    traits: list[str] = Field(default_factory=list)
     personal_goal: str | None = None
     skills: PlayerSkills = Field(default_factory=PlayerSkills)
     carried: list[str] = Field(default_factory=list)
@@ -67,17 +64,24 @@ class ProfileRequest(_ReqModel):
     name: str | None = None
     age: int | None = None
     gender: Gender | None = None
-    traits: list[str] | None = None
     personal_goal: str | None = None
     skills: PlayerSkills | None = None
     carried: list[str] | None = None
-    dog_name: str | None = None
-    dog_description: str | None = None
 
 
 class CreateSquadRequest(_ReqModel):
     token: str
     goal_text: str
+
+
+class EditSquadRequest(_ReqModel):
+    token: str
+    goal_text: str
+
+
+class KickSquadRequest(_ReqModel):
+    token: str
+    player_id: str
 
 
 class JoinSquadRequest(_ReqModel):
@@ -88,11 +92,8 @@ class JoinSquadRequest(_ReqModel):
 class SubmitTurnRequest(_ReqModel):
     token: str
     squad_id: str | None = None
-    role_tag: str | None = None
     action_text: str = ""
     secret_intent: str = ""
-    dog_sense_mode: Literal["hint", "buff"] | None = None
-    dog_sense_target_id: str | None = None
     is_ready: bool = True
     auto_resolve: bool = True
 
@@ -102,6 +103,7 @@ class HostActionRequest(_ReqModel):
         "start_game",
         "next_turn",
         "force_resolve",
+        "retry_resolve",
         "rollback_turn",
         "toggle_afk",
         "trigger_epilogue",
@@ -138,7 +140,7 @@ def _serve_spa(route_label: str):
             f"<!doctype html><html lang='ru'><head><meta charset='utf-8'>"
             f"<title>Пустой мир — {route_label}</title></head>"
             f"<body><h1>Пустой мир ({route_label})</h1>"
-            f"<p>Фронтенд будет собран на Этапе 3 в backend/static.</p></body></html>"
+            f"<p>Фронтенд собирается в backend/static.</p></body></html>"
         ),
         status_code=200,
     )
@@ -148,9 +150,14 @@ def create_app(
     *,
     db_path: str | Path | None = None,
     llm_client: StructuredLLMClient | None = None,
+    countdown_seconds: float = DEFAULT_COUNTDOWN_SECONDS,
 ) -> FastAPI:
     db = Database(db_path=db_path)
-    manager = RoomManager(db=db, llm_client=llm_client)
+    manager = RoomManager(
+        db=db,
+        llm_client=llm_client,
+        countdown_seconds=countdown_seconds,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -158,7 +165,7 @@ def create_app(
         await manager.recover_stuck_rooms()
         yield
 
-    app = FastAPI(title="Пустой мир API", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Пустой мир API", version="0.2.0", lifespan=lifespan)
     app.state.db = db
     app.state.room_manager = manager
 
@@ -180,17 +187,15 @@ def create_app(
         return {"public_base_url": settings.public_base_url}
 
     # ------------------------------------------------------------------
-    # REST API (SPEC.md §7.3)
+    # REST API
     # ------------------------------------------------------------------
 
     @app.post("/api/rooms")
     async def create_room(req: CreateRoomRequest):
         try:
             state = await manager.create_room(
-                start_hour=req.start_hour,
-                season=req.season,
+                start_datetime=req.start_datetime,
                 region=req.region,
-                difficulty=req.difficulty,
                 max_turns=req.max_turns,
                 pvp_enabled=req.pvp_enabled,
             )
@@ -218,7 +223,6 @@ def create_app(
                 name=req.name,
                 age=req.age,
                 gender=req.gender,
-                traits=req.traits,
                 personal_goal=req.personal_goal,
                 skills=req.skills,
                 carried=req.carried,
@@ -242,12 +246,9 @@ def create_app(
                 name=req.name,
                 age=req.age,
                 gender=req.gender,
-                traits=req.traits,
                 personal_goal=req.personal_goal,
                 skills=req.skills,
                 carried=req.carried,
-                dog_name=req.dog_name,
-                dog_description=req.dog_description,
             )
             view = await manager.get_state_view(code, role="player", token=player.token)
         except RoomError as exc:
@@ -264,6 +265,31 @@ def create_app(
         except RoomError as exc:
             _raise_http(exc)
         return {"squad": squad.model_dump(), "state": view}
+
+    @app.put("/api/rooms/{code}/squads/{sid}")
+    async def edit_squad(code: str, sid: str, req: EditSquadRequest):
+        try:
+            squad, _ = await manager.edit_squad(
+                code, token=req.token, squad_id=sid, goal_text=req.goal_text
+            )
+            view = await manager.get_state_view(code, role="player", token=req.token)
+        except RoomError as exc:
+            _raise_http(exc)
+        return {"squad": squad.model_dump(), "state": view}
+
+    @app.post("/api/rooms/{code}/squads/{sid}/kick")
+    async def kick_from_squad(code: str, sid: str, req: KickSquadRequest):
+        try:
+            await manager.kick_from_squad(
+                code,
+                token=req.token,
+                squad_id=sid,
+                target_player_id=req.player_id,
+            )
+            view = await manager.get_state_view(code, role="player", token=req.token)
+        except RoomError as exc:
+            _raise_http(exc)
+        return {"state": view}
 
     @app.post("/api/rooms/{code}/squads/join")
     async def join_squad(code: str, req: JoinSquadRequest):
@@ -288,36 +314,22 @@ def create_app(
         return {"state": view}
 
     @app.post("/api/rooms/{code}/submit")
-    async def submit_turn(
-        code: str,
-        req: SubmitTurnRequest,
-        background_tasks: BackgroundTasks,
-    ):
+    async def submit_turn(code: str, req: SubmitTurnRequest):
         try:
-            _, should_auto_resolve = await manager.submit_turn(
+            _, countdown_started = await manager.submit_turn(
                 code,
                 token=req.token,
                 squad_id=req.squad_id,
-                role_tag=req.role_tag,
                 action_text=req.action_text,
                 secret_intent=req.secret_intent,
-                dog_sense_mode=req.dog_sense_mode,
-                dog_sense_target_id=req.dog_sense_target_id,
                 is_ready=req.is_ready,
+                auto_resolve=req.auto_resolve,
             )
             view = await manager.get_state_view(code, role="player", token=req.token)
         except RoomError as exc:
             _raise_http(exc)
 
-        auto_started = bool(req.auto_resolve and should_auto_resolve)
-        if auto_started:
-            background_tasks.add_task(
-                manager.resolve_turn,
-                code,
-                force=False,
-                suppress_errors=True,
-            )
-        return {"auto_resolve_triggered": auto_started, "state": view}
+        return {"countdown_started": countdown_started, "state": view}
 
     @app.post("/api/rooms/{code}/host/action")
     async def host_action(code: str, req: HostActionRequest):
@@ -328,6 +340,10 @@ def create_app(
                 state, _ = await manager.next_turn(code, step_hours=req.step_hours)
             elif req.action == "force_resolve":
                 state, _ = await manager.resolve_turn(code, force=True)
+            elif req.action == "retry_resolve":
+                state, _ = await manager.resolve_turn(
+                    code, force=True, reuse_pending_rolls=True
+                )
             elif req.action == "rollback_turn":
                 state = await manager.rollback_turn(code)
             elif req.action == "toggle_afk":
@@ -383,7 +399,7 @@ def create_app(
             _raise_http(exc)
 
     # ------------------------------------------------------------------
-    # WebSocket (role-isolated delivery, SPEC.md §7.3)
+    # WebSocket (role-isolated delivery)
     # ------------------------------------------------------------------
 
     @app.websocket("/ws/{code}")

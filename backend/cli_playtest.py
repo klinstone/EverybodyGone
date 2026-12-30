@@ -29,17 +29,15 @@ from backend.models import (
     ResourcePool,
     Squad,
     ThreatOp,
-    Vehicle,
     VehicleOp,
 )
-from backend.patcher import spawn_dogs_for_dead_players
 from backend.pipeline import run_epilogue, run_turn
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
 
 class MockLLMClient:
-    """Deterministic mock LLM client for offline Stage 1 playtest verification."""
+    """Deterministic mock LLM client for offline playtest verification."""
 
     async def generate_structured(
         self,
@@ -50,7 +48,7 @@ class MockLLMClient:
         schema_name: str,
         model_override: str | None = None,
     ) -> LLMCallResult[TModel]:
-        model_name = model_override or "mock/stage1-playtest"
+        model_name = model_override or "mock/v2-playtest"
 
         if output_model is ArbiterOutput:
             parsed: BaseModel = self._mock_arbiter(user_payload)
@@ -75,6 +73,7 @@ class MockLLMClient:
                     status_code=200,
                     finish_reason="stop",
                     latency_ms=1,
+                    reasoning_tokens=0,
                 )
             ],
         )
@@ -85,7 +84,7 @@ class MockLLMClient:
             return ArbiterOutput(
                 reasoning_brief=(
                     "Отряд успешно привёз воду и инструменты со двора. Илья в соло-вылазке "
-                    "получил фатальное поражение током, одновременно тайно пряча банку кофе."
+                    "погиб от короткого замыкания, одновременно тайно пряча банку кофе."
                 ),
                 player_ops=[
                     PlayerOp(
@@ -130,9 +129,13 @@ class MockLLMClient:
                 ],
                 vehicle_ops=[
                     VehicleOp(
-                        vehicle_id="veh_1",
+                        vehicle_id="veh_found",
+                        is_new=True,
+                        name="Toyota RAV4",
+                        fuel_type="gasoline",
                         fuel_pct=46,
                         condition="ok",
+                        location_id="loc_yard",
                     )
                 ],
                 threat_ops=[
@@ -145,10 +148,10 @@ class MockLLMClient:
                     )
                 ],
                 add_archives=["Справочник по автоэлектрике"],
-                add_canon_facts=["На первом этаже подъезда искрит силовой щиток"],
+                add_canon_facts=["Илья погиб у силового щитка на первом этаже"],
                 environment=EnvironmentPatch(
-                    weather="Пасмурно, безветренно",
-                    temperature_c=16,
+                    weather="Пасмурно, морозно",
+                    temperature_c=-12,
                 ),
                 facts=[
                     FactItem(
@@ -182,28 +185,27 @@ class MockLLMClient:
                     ),
                 ],
                 chronicle_public_entry=(
-                    "Отряд пополнил запасы воды и снаряжения во дворе. Илья погиб у неисправного "
-                    "электрощитка — группа потеряла первого участника."
+                    "[Ход 1] Отряд пополнил запасы воды и снаряжения во дворе. Илья погиб у "
+                    "неисправного электрощитка — группа потеряла первого участника."
                 ),
                 secret_log_entries=[
-                    "СЕКРЕТ_ЛОГ_777: Илья перед гибелью тайно присвоил банку молотого кофе."
+                    "[Ход 1] СЕКРЕТ_ЛОГ_777: Илья перед гибелью тайно присвоил банку молотого кофе."
                 ],
-                next_turn_hook_idea="У входа в подъезд поскуливает брошенный дворовый пёс.",
+                next_turn_hook_idea="Нужно обесточить щиток, пока не вспыхнула проводка.",
             )
 
         if turn == 2:
-            # Intentionally tries to kill/injure/level-up the dog so patcher guards are visible!
             return ArbiterOutput(
                 reasoning_brief=(
-                    "Пёс Рекс поддержал Алексея и отвлёк бродячих птиц, пока отряд "
-                    "готовил укрепление квартиры. Попытка Арбитра ранить собаку должна быть "
-                    "заблокирована патчером."
+                    "Отряд безопасно обесточил щиток и перенёс часть вещей в квартиру. "
+                    "Попытка поднять навык на коротком ходу блокируется патчером."
                 ),
                 player_ops=[
                     PlayerOp(
                         player_id="p1",
                         stress_delta=-5,
-                        skill_up="mechanics",  # Must be BLOCKED because step_hours=12 < 168
+                        skill_up="mechanics",  # blocked: 12h < 168h
+                        drop_carried=["Ключи от машины"],
                         add_carried=["Свечи", "Изолента", "Нож", "Консервы", "Пауэрбанк"],
                     ),
                     PlayerOp(
@@ -214,16 +216,6 @@ class MockLLMClient:
                         add_injury_severity="minor",
                         add_injury_hours=24,
                     ),
-                    PlayerOp(
-                        player_id="p3",  # Now a dog!
-                        hp_delta=-999,
-                        set_status="dead",
-                        add_injury_name="Удар обломком",
-                        add_injury_severity="critical",
-                        add_injury_hours=120,
-                        skill_up="survival",
-                        add_carried=["Гаечный ключ"],
-                    ),
                 ],
                 location_ops=[
                     LocationOp(
@@ -233,72 +225,45 @@ class MockLLMClient:
                     )
                 ],
                 vehicle_ops=[],
-                threat_ops=[
-                    ThreatOp(
-                        action="resolve",
-                        threat_id="thr_spark",
-                    )
-                ],
+                threat_ops=[ThreatOp(action="resolve", threat_id="thr_spark")],
                 add_archives=[],
-                add_canon_facts=["К группе прибился рыжий пёс по кличке Рекс"],
+                add_canon_facts=["Щиток в подъезде безопасно обесточен"],
                 environment=None,
                 facts=[
                     FactItem(
-                        text="Рекс вовремя предупредил Алексея лаем и помог безопасно обесточить щиток.",
+                        text="Алексей безопасно обесточил щиток в подъезде.",
                         visibility="public",
-                        visible_to_player_ids=["p1", "p2", "p3"],
+                        visible_to_player_ids=["p1", "p2"],
                     ),
                     FactItem(
                         text="Марина получила неглубокий порез при разборе коробки со стеклом.",
                         visibility="public",
-                        visible_to_player_ids=["p1", "p2", "p3"],
+                        visible_to_player_ids=["p1", "p2"],
                     ),
                 ],
                 player_notes=[
                     PlayerPrivateNote(
                         player_id="p1",
-                        note="Лишнее снаряжение ушло в общий тайник квартиры.",
+                        note="Лишнее снаряжение осталось в тайнике квартиры.",
                     ),
                     PlayerPrivateNote(
                         player_id="p2",
                         note="Порез неглубокий, через сутки заживёт.",
                     ),
-                    PlayerPrivateNote(
-                        player_id="p3",
-                        note="Ты остался цел и невредим — люди почувствовали, что на тебя можно положиться.",
-                    ),
                 ],
-                chronicle_public_entry=(
-                    "Прибившийся пёс Рекс помог Алексею безопасно обесточить щиток в подъезде. "
-                    "Марина поранила ладонь при уборке."
-                ),
+                chronicle_public_entry="Алексей обесточил щиток, Марина слегка поранила ладонь.",
                 secret_log_entries=[],
-                next_turn_hook_idea="Запасы скоропорта истекают — пора планировать вылазку на неделю.",
+                next_turn_hook_idea="Пора планировать вылазку на неделю.",
             )
 
-        # Turn 3: long turn (168h) with valid skill_up
         return ArbiterOutput(
             reasoning_brief=(
-                "Неделя автономного выживания: Алексей освоил ремонт по справочнику, "
-                "Марина практиковалась в перевязках и антисептике, а Рекс обнюхал подвал "
-                "и предупредил о влаге. Добыча со склада компенсировала расход недели."
+                "Неделя автономного выживания: Алексей освоил ремонт, Марина практиковалась "
+                "в перевязках. Добыча компенсировала расход недели."
             ),
             player_ops=[
-                PlayerOp(
-                    player_id="p1",
-                    skill_up="mechanics",
-                    stress_delta=-10,
-                ),
-                PlayerOp(
-                    player_id="p2",
-                    skill_up="medicine",
-                    hp_delta=5,
-                    stress_delta=-8,
-                ),
-                PlayerOp(
-                    player_id="p3",
-                    stress_delta=0,
-                ),
+                PlayerOp(player_id="p1", skill_up="mechanics", stress_delta=-10),
+                PlayerOp(player_id="p2", skill_up="medicine", hp_delta=5, stress_delta=-8),
             ],
             location_ops=[
                 LocationOp(
@@ -311,12 +276,7 @@ class MockLLMClient:
                     water_source="rain_filter",
                 )
             ],
-            vehicle_ops=[
-                VehicleOp(
-                    vehicle_id="veh_1",
-                    fuel_pct=35,
-                )
-            ],
+            vehicle_ops=[],
             threat_ops=[],
             add_archives=["Базовое руководство по фильтрации воды"],
             add_canon_facts=["Стартовая квартира оборудована дождевым фильтром"],
@@ -325,34 +285,25 @@ class MockLLMClient:
                 FactItem(
                     text="За неделю Алексей и Марина наладили дождевой фильтр и перенесли запас консервов.",
                     visibility="public",
-                    visible_to_player_ids=["p1", "p2", "p3"],
-                ),
-                FactItem(
-                    text="Рекс уверенно держит периметр двора и заранее реагирует на скрипы и протечки.",
-                    visibility="public",
-                    visible_to_player_ids=["p1", "p2", "p3"],
-                ),
+                    visible_to_player_ids=["p1", "p2"],
+                )
             ],
             player_notes=[
                 PlayerPrivateNote(
                     player_id="p1",
-                    note="Постоянная практика с инструментом заметно подняла твои навыки механики.",
+                    note="Постоянная практика с инструментом подняла твой навык механики.",
                 ),
                 PlayerPrivateNote(
                     player_id="p2",
-                    note="Порез зажил, а неделя работы с аптечкой улучшила твоё знание медицины.",
-                ),
-                PlayerPrivateNote(
-                    player_id="p3",
-                    note="Твоё чутьё безошибочно уловило сырость и гул труб в подвале.",
+                    note="Порез зажил, а неделя работы с аптечкой улучшила медицину.",
                 ),
             ],
             chronicle_public_entry=(
-                "За долгую неделю группа превратила квартиру в базу с дождевым фильтром, "
-                "пополнила запас консервов и научилась чинить базовое оборудование."
+                "За долгую неделю группа превратила квартиру в базу с дождевым фильтром "
+                "и освоила базовый ремонт и перевязки."
             ),
             secret_log_entries=[],
-            next_turn_hook_idea="Пришло время решить, оставаться в городе или уйти за город.",
+            next_turn_hook_idea="Оставаться в городе или двинуться дальше?",
         )
 
     def _mock_narrator(self, payload: dict[str, Any]) -> NarratorOutput:
@@ -361,51 +312,33 @@ class MockLLMClient:
             return NarratorOutput(
                 headline="Первая потеря у открытого щитка",
                 public_summary=(
-                    "К вечеру пустой квартал окончательно стих, если не считать ветра "
-                    "в проводах и редких щелчков остывающих двигателей. Алексей и Марина "
-                    "действовали слаженно: она прикрывала вход, а он проверил машины и "
-                    "вернул на базу воду вместе с нужным инструментом. В квартире снова "
-                    "появилась надежда пережить ближайшую ночь, но тишину оборвала короткая "
-                    "вспышка в подсобке. Илья рискнул в одиночку полезть к неисправному "
-                    "силовому щитку и погиб мгновенно от короткого замыкания. Никаких чужих "
-                    "следов, голосов или помощи рядом не было и быть не могло — только холодный "
-                    "бетон, запах гари и двое потрясённых друзей, оставшихся вдвоём перед "
-                    "наступающей темнотой первого дня."
+                    "К ночи пустой квартал окончательно стих. Алексей и Марина действовали "
+                    "слаженно: она прикрывала вход, а он проверил машины и вернул на базу воду "
+                    "вместе с инструментом. В подсобке тишину оборвала короткая вспышка — Илья "
+                    "в одиночку полез к неисправному силовому щитку и погиб от удара током."
                 ),
-                next_turn_hook="У подъездной двери тихо скулит потерявшаяся дворовая собака.",
+                next_turn_hook="В подъезде остаётся оголённый провод.",
             )
         if turn == 2:
             return NarratorOutput(
-                headline="Рыжий сторож и тихий щиток",
+                headline="Щиток обесточен ценой пореза",
                 public_summary=(
-                    "На следующий день возле подъезда прочно обосновался рыжий пёс — он "
-                    "не отходил от входа и первым учуял запах нагретой изоляции. Когда "
-                    "Алексей подошёл к опасному щитку, собака тревожно залаяла и отвлекла "
-                    "его ровно на секунду, дав заметить оголённый провод. Щиток удалось "
-                    "безопасно обесточить, а напряжение внутри маленькой группы заметно "
-                    "спало. Марина наводила порядок в прихожей и слегка порезала ладонь о "
-                    "битое стекло, но быстро перевязала рану. За окном по-прежнему не было "
-                    "ни единой живой души, кроме стаи ворон на крыше напротив и нового "
-                    "четвероногого спутника, свернувшегося клубочком на коврике у двери "
-                    "квартиры."
+                    "Утром Алексей аккуратно обесточил аварийный щиток и перенёс лишние вещи "
+                    "в квартиру. Марина разбирала коробки в прихожей и слегка порезала ладонь "
+                    "о битое стекло, но быстро перевязала рану. За окном по-прежнему не было "
+                    "ни единого человека."
                 ),
-                next_turn_hook="Припасы скоропортящейся еды кончаются — пора планировать целую неделю.",
+                next_turn_hook="Припасы тают — пора планировать целую неделю.",
             )
         return NarratorOutput(
             headline="Неделя тишины и новая база",
             public_summary=(
                 "Семь долгих дней превратили случайное убежище в настоящий опорный пункт. "
-                "В абсолютном безмолвии опустевшего города Алексей по справочнику освоил "
-                "мелкий ремонт, а Марина тщательно разобрала аптечки и научилась увереннее "
-                "работать с перевязками и антисептиками. На балконе заработал самодельный "
-                "дождевой фильтр, в шкафах выстроились ряды консервов, добытых в ближних "
-                "кладовых, а порез на ладони Марины давно затянулся. Рыжий пёс Рекс выучил "
-                "каждый скрип на лестничной площадке и безошибочно предупреждал о протечках "
-                "и порывах ветра. Где-то далеко мир продолжал остывать и ржаветь сам по себе, "
-                "но внутри квартиры впервые за всю неделю стало по-настоящему спокойно и "
-                "уютно."
+                "Алексей по справочнику освоил мелкий ремонт, а Марина увереннее работает "
+                "с перевязками и антисептиками. На балконе заработал дождевой фильтр, "
+                "в шкафах выстроились консервы."
             ),
-            next_turn_hook="За окнами тянется пустая трасса — пора решить, оставаться или ехать дальше.",
+            next_turn_hook="Пора решить, оставаться в городе или уйти за город.",
         )
 
     def _mock_epilogue(self, payload: dict[str, Any]) -> EpilogueOutput:
@@ -413,33 +346,26 @@ class MockLLMClient:
         secret_log = payload["world_state"].get("secret_log", [])
         fates: list[PlayerEpilogue] = []
         for p in players:
-            is_dog = p["entity_type"] == "dog"
             fates.append(
                 PlayerEpilogue(
                     player_id=p["id"],
-                    name=p["dog_name"] if is_dog else p["name"],
+                    name=p["name"],
                     fate=(
-                        f"Пёс {p['dog_name']} (бывший {p['former_human_name']}) стал неотъемлемой "
-                        "частью команды, предупредил лаем у искрящего щитка и пережил все "
-                        "испытания рядом с людьми."
-                        if is_dog
-                        else f"{p['name']} прошёл до финала, наладил фильтр и освоил ремонт."
+                        f"{p['name']} погиб в самом начале пути."
+                        if p["status"] == "dead"
+                        else f"{p['name']} пережил зиму на укреплённой базе."
                         if p.get("gender") == "M"
-                        else f"{p['name']} прошла до финала, сохранила спокойствие и помогла всем выстоять."
+                        else f"{p['name']} пережила зиму на укреплённой базе."
                     ),
                 )
             )
         return EpilogueOutput(
             title="Огоньки в пустом квартале",
             group_fate=(
-                "Они не нашли других людей — и никогда не должны были. Вместо напрасной "
-                "погони за чужими следами Алексей и Марина научились жить в тишине, "
-                "поддерживая друг друга и полагаясь на простое тепло, собранный инструмент "
-                "и верного рыжего пса. Позже в разобранных вещах Ильи нашлась та самая "
-                "спрятанная банка кофе — она заставила их впервые за долгое время грустно "
-                "улыбнуться. Огромный город остался принадлежать ветру, птицам и ржавеющим "
-                "машинам, реакторы по всей стране спокойно заглушены автоматикой, а на одном "
-                "маленьком балконе по-прежнему ровно капала чистая вода из фильтра."
+                "Они не нашли других людей — и никогда не должны были. Алексей и Марина "
+                "научились жить в тишине, поддерживая друг друга на базе с дождевым фильтром. "
+                "Потеря Ильи в первый день оставила шрам, но именно она заставила их беречь "
+                "каждый шаг."
             ),
             player_fates=fates,
             secrets_revealed=list(secret_log),
@@ -452,21 +378,21 @@ def build_initial_state() -> GameState:
         turn=0,
         max_turns=15,
         phase="PLANNING",
-        difficulty="realistic",
         pvp_enabled=True,
         prologue_text=(
-            "К пяти вечера улицы опустели без единого крика. Вы пережили первый шок "
+            "К восьми вечера улицы опустели без единого крика. Вы пережили первый шок "
             "и собрались в стартовой квартире."
         ),
-        start_hour=17,
+        start_datetime="2026-12-15T20:00",
+        current_datetime="2026-12-15T20:00",
         elapsed_hours=4,
         current_step_hours=4,
-        display_date="День 1, 17:00",
+        display_date="15 декабря 2026, 20:00",
         time_of_day="evening",
-        season="summer",
+        season="winter",
         region="Томская область",
-        weather="Пасмурно, без осадков",
-        temperature_c=18,
+        weather="Морозно, слабый снег",
+        temperature_c=-15,
         locations=[
             Location(
                 id="loc_start",
@@ -482,16 +408,7 @@ def build_initial_state() -> GameState:
                 stash=["Канистра пустая", "Запасные батарейки"],
             )
         ],
-        vehicles=[
-            Vehicle(
-                id="veh_1",
-                name="Toyota RAV4",
-                fuel_type="gasoline",
-                fuel_pct=50,
-                condition="ok",
-                location_id="loc_start",
-            )
-        ],
+        vehicles=[],
         players=[
             Player(
                 id="p1",
@@ -501,7 +418,6 @@ def build_initial_state() -> GameState:
                 gender="M",
                 location_id="loc_start",
                 skills=PlayerSkills(driving=2, mechanics=1, electronics=1),
-                traits=["Спокойный", "Практичный"],
                 personal_goal="Оборудовать надёжную базу",
                 carried=["Аптечка автомобильная", "Ключи от машины"],
             ),
@@ -513,7 +429,6 @@ def build_initial_state() -> GameState:
                 gender="F",
                 location_id="loc_start",
                 skills=PlayerSkills(medicine=1, crafting=1, survival=1),
-                traits=["Внимательная", "Сдержанная"],
                 carried=["Телефон", "Бутылка воды"],
             ),
             Player(
@@ -524,7 +439,6 @@ def build_initial_state() -> GameState:
                 gender="M",
                 location_id="loc_start",
                 skills=PlayerSkills(electronics=1, survival=1),
-                traits=["Импульсивный"],
                 carried=["Отвёртка"],
             ),
         ],
@@ -539,6 +453,7 @@ def _assert_no_secrets_in_narrator(narrator_payload: dict[str, Any]) -> None:
         "secret_intent",
         "secret_rolls",
         "defense_rolls",
+        "chronicle_public_entry",
         "СЕКРЕТ_МАРКЕР_777",
         "СЕКРЕТ_ЛОГ_777",
     )
@@ -561,17 +476,14 @@ async def run_playtest(use_mock: bool) -> None:
     rng = random.Random(42)
     state = build_initial_state()
 
-    # Turn 1: Squad (p1 + p2) + Solo (p3) with secret_intent
+    # Turn 1: Squad (p1 + p2, p2 with empty action_text!) + Solo (p3) with secret_intent
     state.squads = [Squad(id="sq1", creator_player_id="p1", goal_text="Проверить двор и принести воду")]
     state.submissions = [
         PlayerSubmission(
-            player_id="p1", squad_id="sq1", role_tag="За рулём",
+            player_id="p1", squad_id="sq1",
             action_text="Осматриваю машины во дворе и собираю воду", is_ready=True,
         ),
-        PlayerSubmission(
-            player_id="p2", squad_id="sq1", role_tag="На стрёме",
-            action_text="Помогаю носить канистры и слежу за подъездом", is_ready=True,
-        ),
+        PlayerSubmission(player_id="p2", squad_id="sq1", action_text="", is_ready=True),
         PlayerSubmission(
             player_id="p3",
             action_text="Проверяю силовой щиток в подсобке без перчаток",
@@ -584,32 +496,16 @@ async def run_playtest(use_mock: bool) -> None:
     state = res1.state
     _print_turn_summary(res1)
 
-    # Convert deceased human -> dog for Turn 2
-    converted = spawn_dogs_for_dead_players(state)
-    if converted:
-        for pid in converted:
-            dog = next(p for p in state.players if p.id == pid)
-            dog.dog_name = "Рекс"
-            dog.dog_description = "Дружелюбный рыжий дворовый пёс."
-        print(f"\n[Между ходами] Переведены в режим собаки: {converted}")
-
-    # Turn 2: Dog buff (+10) + squad + blocked skill_up + dog immortality test
+    # Turn 2: Short turn (12h) with blocked skill_up, drop_carried & overflow
     state.squads = [Squad(id="sq2", creator_player_id="p1", goal_text="Обесточить искрящий щиток")]
     state.submissions = [
         PlayerSubmission(
-            player_id="p1", squad_id="sq2", role_tag="Помогаю",
+            player_id="p1", squad_id="sq2",
             action_text="Аккуратно обесточиваю щиток и забираю инструменты", is_ready=True,
         ),
         PlayerSubmission(
-            player_id="p2", squad_id="sq2", role_tag="На стрёме",
+            player_id="p2", squad_id="sq2",
             action_text="Убираю битое стекло в прихожей", is_ready=True,
-        ),
-        PlayerSubmission(
-            player_id="p3",  # dog
-            action_text="Лаю при запахе искры и предупреждаю Алексея",
-            dog_sense_mode="buff",
-            dog_sense_target_id="p1",
-            is_ready=True,
         ),
     ]
     res2 = await run_turn(state, step_hours=12, llm_client=client, rng=rng)
@@ -617,7 +513,7 @@ async def run_playtest(use_mock: bool) -> None:
     state = res2.state
     _print_turn_summary(res2)
 
-    # Turn 3: Long turn (168h = 1 week) with valid skill_up + dog hint
+    # Turn 3: Long turn (168h = 1 week) with valid skill_up
     state.squads = []
     state.submissions = [
         PlayerSubmission(
@@ -628,12 +524,6 @@ async def run_playtest(use_mock: bool) -> None:
         PlayerSubmission(
             player_id="p2",
             action_text="Неделю разбираю аптечки и практикую перевязки",
-            is_ready=True,
-        ),
-        PlayerSubmission(
-            player_id="p3",  # dog
-            action_text="Охраняю двор и обнюхиваю подвал",
-            dog_sense_mode="hint",
             is_ready=True,
         ),
     ]
@@ -650,41 +540,41 @@ async def run_playtest(use_mock: bool) -> None:
     print(f"Судьба группы: {ep.group_fate}")
     for pf in ep.player_fates:
         print(f"  - [{pf.player_id}] {pf.name}: {pf.fate}")
-    print(f"Раскрытые тайны (кнопка «Показать все тайны»): {ep.secrets_revealed}")
-    print(f"Тайный лог: {state.secret_log}")
+    print(f"Тайный лог (без дублей префиксов): {state.secret_log}")
     print("\nPlaytest завершён успешно.")
 
 
 def _print_turn_summary(res: Any) -> None:
     st = res.state
-    print(f"\n--- ХОД {st.turn} | {st.display_date} | шаг {st.current_step_hours}ч | {st.weather} ({st.temperature_c}°C) ---")
-    print(f"Публичные броски: {[(r.roll_id, r.natural_roll, r.effective_roll, r.roll_band) for r in res.rolls.public_rolls]}")
-    print(f"Секретные броски (скрыты от /host и Рассказчика): {list(res.rolls.secret_rolls.keys())}")
-    print(f"Скрытые defense_rolls: {list(res.rolls.defense_rolls.keys())}")
-    print(f"Ощутимые события мира: {res.decay_result.immediate_world_events}")
-    print(f"Фоновые диффы (скрыты от Рассказчика): {res.decay_result.background_transitions}")
-    if res.random_event:
-        print(f"Случайное событие: [{res.random_event.id}/{res.random_event.tone}] {res.random_event.directive}")
-    if res.dog_hints:
-        print(f"Подсказки Чутья: {res.dog_hints}")
+    print(
+        f"\n--- ХОД {st.turn} | {st.display_date} | шаг {st.current_step_hours}ч | "
+        f"{st.weather} ({st.temperature_c}°C) ---"
+    )
+    print(
+        f"Публичные броски: "
+        f"{[(r.roll_id, r.natural_roll, r.effective_roll, r.roll_band) for r in res.rolls.public_rolls]}"
+    )
+    print(f"Секретные броски: {list(res.rolls.secret_rolls.keys())}")
+    print(f"Осложнения: {res.complication_hints}")
+    print(f"Хроника[-1]: {st.chronicle_recent[-1] if st.chronicle_recent else ''}")
     if res.patch_report.warnings:
         print(f"Предупреждения патчера: {res.patch_report.warnings}")
     nar = res.narrator_result.parsed
-    print(f"Рассказчик: «{nar.headline}» ({len(nar.public_summary.split())} слов)")
-    print(f"  {nar.public_summary}")
-    print(f"  Зацепка: {nar.next_turn_hook}")
+    print(f"Рассказчик: «{nar.headline}»")
     for p in st.players:
-        label = f"{p.dog_name} (пёс)" if p.entity_type == "dog" else p.name
+        delta = st.last_player_deltas.get(p.id)
+        overflow = delta.items_overflowed if delta else []
         print(
-            f"  [{p.id}] {label}: status={p.status}, hp={p.hp}, stress={p.stress}, "
-            f"carried={len(p.carried)}/6, mech={p.skills.mechanics}, med={p.skills.medicine}"
+            f"  [{p.id}] {p.name}: status={p.status}, hp={p.hp}, stress={p.stress}, "
+            f"carried={len(p.carried)}/6, overflow={overflow}, "
+            f"mech={p.skills.mechanics}, med={p.skills.medicine}"
         )
 
 
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    parser = argparse.ArgumentParser(description="CLI playtest for Empty World Stage 1")
+    parser = argparse.ArgumentParser(description="CLI playtest for Empty World v2")
     parser.add_argument("--mock", action="store_true", help="Run deterministic offline playtest")
     args = parser.parse_args()
     asyncio.run(run_playtest(use_mock=args.mock))

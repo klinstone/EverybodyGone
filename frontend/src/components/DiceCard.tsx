@@ -1,20 +1,43 @@
 import { Dices, Lock } from 'lucide-react';
 import { ROLL_BAND_CLASS, ROLL_BAND_LABEL } from '../labels';
-import type { RollResult } from '../types';
+import type { HostPublicRoll, RollResult } from '../types';
 
 interface DiceCardProps {
-  roll: RollResult;
+  roll: RollResult | HostPublicRoll;
   privateBadge?: boolean;
+  hostSanitized?: boolean;
   compact?: boolean;
 }
 
-export function DiceCard({ roll, privateBadge = false, compact = false }: DiceCardProps) {
+function isFullRoll(roll: RollResult | HostPublicRoll): roll is RollResult {
+  return 'natural_roll' in roll && 'modifiers' in roll;
+}
+
+export function DiceCard({
+  roll,
+  privateBadge = false,
+  hostSanitized = false,
+  compact = false,
+}: DiceCardProps) {
+  const full = !hostSanitized && isFullRoll(roll) ? roll : null;
+  const isCrit = full
+    ? full.natural_roll <= 2 || full.natural_roll >= 99
+    : 'is_crit' in roll
+    ? roll.is_crit
+    : roll.roll_band === 'critical_fail' || roll.roll_band === 'critical_success';
+
   const mods: string[] = [];
-  if (roll.modifiers.mode !== 0) mods.push(`режим ${roll.modifiers.mode > 0 ? '+' : ''}${roll.modifiers.mode}`);
-  if (roll.modifiers.help !== 0) mods.push(`помощь +${roll.modifiers.help}`);
-  if (roll.modifiers.state !== 0) mods.push(`состояние ${roll.modifiers.state}`);
-  if (roll.modifiers.secret !== 0) mods.push(`тайна ${roll.modifiers.secret}`);
-  if (roll.modifiers.dog !== 0) mods.push(`чутьё +${roll.modifiers.dog}`);
+  if (full) {
+    if (full.modifiers.help !== 0) {
+      mods.push(`помощь +${full.modifiers.help}`);
+    }
+    if (full.modifiers.state !== 0) {
+      mods.push(`состояние ${full.modifiers.state}`);
+    }
+    if (full.modifiers.secret !== 0) {
+      mods.push(`секрет ${full.modifiers.secret}`);
+    }
+  }
 
   return (
     <div
@@ -37,7 +60,7 @@ export function DiceCard({ roll, privateBadge = false, compact = false }: DiceCa
             )}
             <span className="truncate font-medium text-slate-200">{roll.label}</span>
           </div>
-          {!compact && mods.length > 0 && (
+          {full && !compact && mods.length > 0 && (
             <p className="mt-1.5 text-xs text-mist">Модификаторы: {mods.join(' · ')}</p>
           )}
         </div>
@@ -46,12 +69,14 @@ export function DiceCard({ roll, privateBadge = false, compact = false }: DiceCa
           <div className="font-mono text-2xl font-bold leading-none text-slate-50">
             {roll.effective_roll}
           </div>
-          <div className="mt-1 text-[11px] font-mono text-mist">
-            d100: {roll.natural_roll}
-            {roll.modifier_total !== 0
-              ? ` (${roll.modifier_total > 0 ? '+' : ''}${roll.modifier_total})`
-              : ''}
-          </div>
+          {full && (
+            <div className="mt-1 text-[11px] font-mono text-mist">
+              nat: {full.natural_roll}
+              {full.modifier_total !== 0
+                ? ` (${full.modifier_total > 0 ? '+' : ''}${full.modifier_total})`
+                : ''}
+            </div>
+          )}
         </div>
       </div>
 
@@ -59,9 +84,15 @@ export function DiceCard({ roll, privateBadge = false, compact = false }: DiceCa
         <span className={`badge ${ROLL_BAND_CLASS[roll.roll_band]}`}>
           {ROLL_BAND_LABEL[roll.roll_band]}
         </span>
-        {(roll.natural_roll <= 2 || roll.natural_roll >= 99) && (
-          <span className="text-[11px] text-amber-200 font-medium">
-            Натуральный бросок: {roll.natural_roll}
+        {isCrit && (
+          <span
+            className={`badge font-bold ${
+              roll.roll_band === 'critical_fail'
+                ? 'border-rose-400 bg-rose-500/30 text-rose-100'
+                : 'border-amberlamp bg-amberlamp/30 text-amber-100'
+            }`}
+          >
+            {full ? `КРИТ! (nat ${full.natural_roll})` : 'КРИТ!'}
           </span>
         )}
       </div>

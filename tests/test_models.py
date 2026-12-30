@@ -11,6 +11,8 @@ from backend.models import (
     EpilogueOutput,
     GameState,
     NarratorOutput,
+    Player,
+    PlayerSubmission,
     StrictModel,
     to_strict_json_schema,
 )
@@ -58,9 +60,18 @@ def test_to_strict_json_schema_rejects_free_form_dict() -> None:
         to_strict_json_schema(BadOutput)
 
 
-def test_extra_forbid_on_core_models() -> None:
+def test_removed_fields_rejected_by_extra_forbid() -> None:
     with pytest.raises(ValidationError):
-        GameState(room_code="ABC123", unknown_field=123)  # type: ignore[call-arg]
+        GameState(room_code="ABC123", difficulty="hardcore")  # type: ignore[call-arg]
+
+    with pytest.raises(ValidationError):
+        Player(id="p1", token="t1", name="Анна", location_id="loc_1", entity_type="dog")  # type: ignore[call-arg]
+
+    with pytest.raises(ValidationError):
+        Player(id="p1", token="t1", name="Анна", location_id="loc_1", traits=["Тихая"])  # type: ignore[call-arg]
+
+    with pytest.raises(ValidationError):
+        PlayerSubmission(player_id="p1", role_tag="Помогаю")  # type: ignore[call-arg]
 
     with pytest.raises(ValidationError):
         NarratorOutput(

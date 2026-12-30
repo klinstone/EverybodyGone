@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import random
 
-from backend.models import Difficulty, EventTone, GameState, Player, RandomEventDirective
+from backend.models import EventTone, GameState, RandomEventDirective, TurnRolls
 
 EVENT_CHANCE = 0.35
 
-TONE_WEIGHTS: dict[Difficulty, dict[EventTone, float]] = {
-    "easy": {"positive": 0.45, "atmospheric": 0.35, "negative": 0.20},
-    "realistic": {"positive": 0.25, "atmospheric": 0.40, "negative": 0.35},
-    "hardcore": {"positive": 0.15, "atmospheric": 0.30, "negative": 0.55},
+BALANCED_TONE_WEIGHTS: dict[EventTone, float] = {
+    "positive": 0.25,
+    "atmospheric": 0.40,
+    "negative": 0.35,
 }
 
 EVENT_CATALOG: tuple[RandomEventDirective, ...] = (
@@ -90,11 +90,29 @@ EVENT_CATALOG: tuple[RandomEventDirective, ...] = (
     ),
 )
 
+COMPLICATION_CATALOG: tuple[tuple[str, str], ...] = (
+    ("comp_wear", "поломка или износ вещи"),
+    ("comp_time", "потеря времени"),
+    ("comp_locked", "запертая преграда"),
+    ("comp_nav", "ошибка ориентирования"),
+    ("comp_noise", "шум или животные"),
+    ("comp_fatigue", "усталость или стресс"),
+    ("comp_clothes", "порча одежды"),
+    ("comp_tool", "нехватка инструмента"),
+    ("comp_weather", "погодная или дорожная помеха"),
+    ("comp_spill", "пролитый или испорченный запас"),
+    ("comp_minor", "бытовая мелочь"),
+    ("comp_injury", "неловкая травма"),
+)
 
-def _pick_tone(difficulty: Difficulty, rng: random.Random) -> EventTone:
-    weights = TONE_WEIGHTS[difficulty]
+_COMPLICATION_BANDS = frozenset(
+    {"critical_fail", "fail", "fail_with_silver_lining", "success_with_cost"}
+)
+
+
+def _pick_tone(rng: random.Random) -> EventTone:
     tones: list[EventTone] = ["positive", "atmospheric", "negative"]
-    probs = [weights[t] for t in tones]
+    probs = [BALANCED_TONE_WEIGHTS[t] for t in tones]
     return rng.choices(tones, weights=probs, k=1)[0]
 
 
@@ -109,7 +127,7 @@ def maybe_pick_random_event(
     if not force and generator.random() >= EVENT_CHANCE:
         return None
 
-    tone = _pick_tone(state.difficulty, generator)
+    tone = _pick_tone(generator)
     candidates = [
         e for e in EVENT_CATALOG if e.tone == tone and e.id != state.last_event_id
     ]
@@ -118,90 +136,21 @@ def maybe_pick_random_event(
     return generator.choice(candidates)
 
 
-def generate_dog_hint(
+def pick_complication_hints(
     state: GameState,
-    dog_player: Player,
+    rolls: TurnRolls,
     *,
     rng: random.Random | None = None,
-) -> str:
-    """Generate a grounded animal-perspective hint about nearest risk or decay (no humans!)."""
+) -> tuple[list[str], list[str]]:
+    """If any roll failed or succeeded with cost, pick 2 distinct complication types not used last turn."""
+    all_rolls = list(rolls.public_rolls) + list(rolls.secret_rolls.values())
+    if not any(r.roll_band in _COMPLICATION_BANDS for r in all_rolls):
+        return [], []
+
     generator = rng or random.Random()
-    infra = state.infrastructure
-    dog_loc = dog_player.location_id
-
-    # 1. Prioritize active threats (same location first, high urgency first)
-    urgency_rank = {"high": 3, "medium": 2, "low": 1}
-    sorted_threats = sorted(
-        state.active_threats,
-        key=lambda t: (
-            1 if t.location_id == dog_loc else 0,
-            urgency_rank[t.urgency],
-        ),
-        reverse=True,
-    )
-    if sorted_threats:
-        threat = sorted_threats[0]
-        where = "совсем рядом" if threat.location_id == dog_loc else "неподалёку"
-        return (
-            f"Чутьё настораживает {where}: тянет тревогой — возможное опасение: "
-            f"«{threat.description}». Других людей нет, источник — техника, среда или животные."
-        )
-
-    # 2. Check acute infrastructure risks and hazards
-    candidates: list[str] = []
-    if infra.tap_water == "pipes_burst":
-        candidates.append(
-            "Чутьё улавливает сырость и металлический звон из стен — трубы не выдержали холода."
-        )
-    elif infra.tap_water == "low_pressure":
-        candidates.append(
-            "В стенах глухо булькает и стихает гул — напор воды скоро совсем сойдёт на нет."
-        )
-    if "local_fires" in infra.city_hazards:
-        candidates.append(
-            "Ветер приносит едкую гарь горелой проводки и пластика со стороны пустых домов."
-        )
-    if infra.grid_power == "unstable":
-        candidates.append(
-            "Трансформатор и провода поблизости гудят неровно, попахивает нагретой изоляцией."
-        )
-    if infra.heating == "cooling":
-        candidates.append(
-            "От батарей уходит последнее тепло — к ночи в помещениях заметно выстудит."
-        )
-    if infra.food_status == "perishables_spoiling":
-        candidates.append(
-            "Из закрытых шкафов и багажников уже тянет кислым духом портящейся еды."
-        )
-    if "feral_dogs" in infra.city_hazards:
-        candidates.append(
-            "На соседних улицах чужие звериные запахи и далёкий лай — сбиваются в стаи."
-        )
-
-    if candidates:
-        return generator.choice(candidates)
-
-    # 3. Ambient fallback
-    if state.temperature_c <= -10:
-        return "Воздух колючий и сухой: мороз быстро вымораживает неотапливаемые углы и технику."
-    return (
-        "Вокруг тихо и пусто: острый слух ловит только ветер, скрип жести и "
-        "редкие щелчки остывающей техники."
-    )
-
-
-def generate_dog_hints(
-    state: GameState,
-    *,
-    rng: random.Random | None = None,
-) -> dict[str, str]:
-    """Generate private hints for every active dog whose submission chose mode='hint'."""
-    hints: dict[str, str] = {}
-    players_by_id = {p.id: p for p in state.players}
-    for sub in state.submissions:
-        player = players_by_id.get(sub.player_id)
-        if not player or player.entity_type != "dog" or player.status != "active":
-            continue
-        if sub.dog_sense_mode == "hint":
-            hints[player.id] = generate_dog_hint(state, player, rng=rng)
-    return hints
+    excluded = set(state.last_complication_ids)
+    candidates = [c for c in COMPLICATION_CATALOG if c[0] not in excluded]
+    if len(candidates) < 2:
+        candidates = list(COMPLICATION_CATALOG)
+    chosen = generator.sample(candidates, k=2)
+    return [c[0] for c in chosen], [c[1] for c in chosen]

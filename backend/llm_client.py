@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -15,6 +16,8 @@ TModel = TypeVar("TModel", bound=BaseModel)
 
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?```\s*$", re.DOTALL)
 
+DEFAULT_HTTP_TIMEOUT = httpx.Timeout(connect=20.0, read=120.0, write=30.0, pool=10.0)
+
 
 class LLMCallAttemptLog(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -27,6 +30,7 @@ class LLMCallAttemptLog(BaseModel):
     latency_ms: int = 0
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    reasoning_tokens: int = 0
     error: str | None = None
 
 
@@ -78,9 +82,27 @@ def _is_strict_schema_400(response: httpx.Response) -> bool:
     if response.status_code != 400:
         return False
     body = response.text.lower()
-    # Treat any 400 referencing schema/response_format/strict/parameters (or generic 400) as eligible for json_object fallback.
-    keywords = ("json_schema", "strict", "response_format", "schema", "require_parameters", "parameter", "unsupported")
+    keywords = (
+        "json_schema",
+        "strict",
+        "response_format",
+        "schema",
+        "require_parameters",
+        "parameter",
+        "unsupported",
+    )
     return any(k in body for k in keywords) or True
+
+
+def _extract_reasoning_tokens(usage: dict[str, Any]) -> int:
+    details = usage.get("completion_tokens_details")
+    if isinstance(details, dict):
+        raw = details.get("reasoning_tokens", 0)
+        try:
+            return int(raw or 0)
+        except (TypeError, ValueError):
+            return 0
+    return 0
 
 
 class OpenRouterClient:
@@ -91,11 +113,13 @@ class OpenRouterClient:
         settings: Settings | None = None,
         *,
         transport: httpx.AsyncBaseTransport | None = None,
-        timeout: float = 90.0,
+        timeout: httpx.Timeout | float | None = None,
+        retry_delay_seconds: float = 2.0,
     ) -> None:
         self.settings = settings or get_settings()
         self._transport = transport
-        self._timeout = timeout
+        self._timeout = DEFAULT_HTTP_TIMEOUT if timeout is None else timeout
+        self._retry_delay_seconds = retry_delay_seconds
 
     def _build_headers(self) -> dict[str, str]:
         if not self.settings.openrouter_api_key:
@@ -118,7 +142,9 @@ class OpenRouterClient:
         body: dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "reasoning": {"effort": _safe_reasoning_effort(self.settings.openrouter_reasoning_effort)},
+            "reasoning": {
+                "effort": _safe_reasoning_effort(self.settings.openrouter_reasoning_effort)
+            },
             "max_tokens": self.settings.max_tokens,
             "top_p": self.settings.top_p,
         }
@@ -180,9 +206,11 @@ class OpenRouterClient:
             timeout=self._timeout,
         ) as client:
             for model, stage in plan:
+                if stage in ("retry", "fallback") and self._retry_delay_seconds > 0:
+                    await asyncio.sleep(self._retry_delay_seconds)
+
                 use_json_object = model_json_object_mode.get(model, False)
 
-                # Allow one seamless downgrade from strict json_schema -> json_object on HTTP 400
                 for downgrade_try in range(2):
                     sys_text = system_prompt + (schema_hint if use_json_object else "")
                     messages: list[dict[str, str]] = [
@@ -219,7 +247,7 @@ class OpenRouterClient:
                         )
                     except httpx.HTTPError as exc:
                         elapsed_ms = int((time.perf_counter() - started) * 1000)
-                        last_error = f"HTTP error: {exc}"
+                        last_error = f"HTTP error: {type(exc).__name__}: {exc}"
                         attempts.append(
                             LLMCallAttemptLog(
                                 stage=stage,
@@ -233,7 +261,6 @@ class OpenRouterClient:
 
                     elapsed_ms = int((time.perf_counter() - started) * 1000)
 
-                    # HTTP 400 fallback from strict json_schema -> json_object
                     if (
                         not use_json_object
                         and downgrade_try == 0
@@ -286,6 +313,7 @@ class OpenRouterClient:
                     usage = payload.get("usage") or {}
                     prompt_tokens = usage.get("prompt_tokens")
                     completion_tokens = usage.get("completion_tokens")
+                    reasoning_tokens = _extract_reasoning_tokens(usage)
                     choices = payload.get("choices") or []
                     if not choices:
                         last_error = "OpenRouter returned empty choices"
@@ -298,6 +326,7 @@ class OpenRouterClient:
                                 latency_ms=elapsed_ms,
                                 prompt_tokens=prompt_tokens,
                                 completion_tokens=completion_tokens,
+                                reasoning_tokens=reasoning_tokens,
                                 error=last_error,
                             )
                         )
@@ -321,6 +350,7 @@ class OpenRouterClient:
                                 latency_ms=elapsed_ms,
                                 prompt_tokens=prompt_tokens,
                                 completion_tokens=completion_tokens,
+                                reasoning_tokens=reasoning_tokens,
                                 error=last_error,
                             )
                         )
@@ -339,6 +369,7 @@ class OpenRouterClient:
                                 latency_ms=elapsed_ms,
                                 prompt_tokens=prompt_tokens,
                                 completion_tokens=completion_tokens,
+                                reasoning_tokens=reasoning_tokens,
                                 error=last_error,
                             )
                         )
@@ -358,6 +389,7 @@ class OpenRouterClient:
                                 latency_ms=elapsed_ms,
                                 prompt_tokens=prompt_tokens,
                                 completion_tokens=completion_tokens,
+                                reasoning_tokens=reasoning_tokens,
                                 error=last_error[:600],
                             )
                         )
@@ -373,6 +405,7 @@ class OpenRouterClient:
                             latency_ms=elapsed_ms,
                             prompt_tokens=prompt_tokens,
                             completion_tokens=completion_tokens,
+                            reasoning_tokens=reasoning_tokens,
                         )
                     )
                     return LLMCallResult(

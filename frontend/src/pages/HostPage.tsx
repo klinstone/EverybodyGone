@@ -4,16 +4,17 @@ import {
   Car,
   CheckCircle2,
   Clock,
-  Dog,
   Eye,
   Flame,
   Loader2,
   MapPin,
   Play,
+  RefreshCw,
   RotateCcw,
   ScrollText,
   ShieldAlert,
   Sparkles,
+  Timer,
   Users,
   Zap,
 } from 'lucide-react';
@@ -23,7 +24,6 @@ import { DiceCard } from '../components/DiceCard';
 import { HeaderBar } from '../components/HeaderBar';
 import {
   CONDITION_LABEL,
-  DIFFICULTY_LABEL,
   FUEL_LABEL,
   HAZARD_LABEL,
   INFRA_VALUE_LABEL,
@@ -40,16 +40,21 @@ import {
   TIME_OF_DAY_LABEL,
 } from '../labels';
 import type {
-  Difficulty,
+  CountdownStartedEvent,
   EpilogueSecretsResponse,
+  HostPublicRoll,
   HostStateView,
-  RollResult,
   RollsReadyEvent,
-  Season,
 } from '../types';
 import { useRoomSocket } from '../useRoomSocket';
 
 const STORAGE_HOST_ROOM = 'ew_host_room';
+
+function defaultLocalDatetimeInput(): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}`;
+}
 
 export function HostPage() {
   const initialRoom = useMemo(() => {
@@ -60,18 +65,18 @@ export function HostPage() {
   const [roomCode, setRoomCode] = useState<string | null>(initialRoom);
   const [joinCodeInput, setJoinCodeInput] = useState(initialRoom || '');
   const [state, setState] = useState<HostStateView | null>(null);
-  const [liveRolls, setLiveRolls] = useState<RollResult[]>([]);
+  const [liveRolls, setLiveRolls] = useState<HostPublicRoll[]>([]);
   const [publicBaseUrl, setPublicBaseUrl] = useState('');
   const [selectedStep, setSelectedStep] = useState<number>(4);
   const [secrets, setSecrets] = useState<EpilogueSecretsResponse | null>(null);
+  const [countdownEndsAt, setCountdownEndsAt] = useState<number | null>(null);
+  const [countdownRemaining, setCountdownRemaining] = useState<number>(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Room creation form
-  const [startHour, setStartHour] = useState(17);
-  const [season, setSeason] = useState<Season>('summer');
+  // Room creation form (concrete datetime, no difficulty selector)
+  const [startDatetime, setStartDatetime] = useState<string>(defaultLocalDatetimeInput);
   const [region, setRegion] = useState('Томская область');
-  const [difficulty, setDifficulty] = useState<Difficulty>('realistic');
   const [maxTurns, setMaxTurns] = useState(15);
   const [pvpEnabled, setPvpEnabled] = useState(true);
 
@@ -80,6 +85,25 @@ export function HostPage() {
       .then((cfg) => setPublicBaseUrl(cfg.public_base_url || ''))
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!countdownEndsAt) {
+      setCountdownRemaining(0);
+      return;
+    }
+    const tick = () => {
+      const leftMs = countdownEndsAt - Date.now();
+      if (leftMs <= 0) {
+        setCountdownRemaining(0);
+        setCountdownEndsAt(null);
+      } else {
+        setCountdownRemaining(Math.ceil(leftMs / 1000));
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 150);
+    return () => window.clearInterval(timer);
+  }, [countdownEndsAt]);
 
   useEffect(() => {
     if (!roomCode) return;
@@ -101,6 +125,9 @@ export function HostPage() {
   const handleState = useCallback((next: HostStateView) => {
     setState(next);
     setSelectedStep(next.current_step_hours);
+    if (next.phase !== 'PLANNING') {
+      setCountdownEndsAt(null);
+    }
     if (next.phase !== 'EPILOGUE') {
       setSecrets(null);
     }
@@ -116,6 +143,15 @@ export function HostPage() {
     setLiveRolls(ev.public_rolls);
   }, []);
 
+  const handleCountdownStarted = useCallback((ev: CountdownStartedEvent) => {
+    const parsed = Date.parse(ev.ends_at);
+    setCountdownEndsAt(Number.isFinite(parsed) ? parsed : Date.now() + ev.seconds * 1000);
+  }, []);
+
+  const handleCountdownCancelled = useCallback(() => {
+    setCountdownEndsAt(null);
+  }, []);
+
   const handleSocketError = useCallback((msg: string) => {
     setError(msg);
   }, []);
@@ -125,6 +161,8 @@ export function HostPage() {
     role: 'host',
     onState: handleState,
     onRollsReady: handleRollsReady,
+    onCountdownStarted: handleCountdownStarted,
+    onCountdownCancelled: handleCountdownCancelled,
     onError: handleSocketError,
   });
 
@@ -134,10 +172,8 @@ export function HostPage() {
     setError(null);
     try {
       const res = await createRoom({
-        start_hour: startHour,
-        season,
+        start_datetime: startDatetime || null,
         region: region.trim() || 'Томская область',
-        difficulty,
         max_turns: maxTurns,
         pvp_enabled: pvpEnabled,
       });
@@ -151,9 +187,7 @@ export function HostPage() {
     }
   };
 
-  const runHostAction = async (
-    payload: Parameters<typeof hostAction>[1],
-  ) => {
+  const runHostAction = async (payload: Parameters<typeof hostAction>[1]) => {
     if (!roomCode) return;
     setBusy(true);
     setError(null);
@@ -192,6 +226,7 @@ export function HostPage() {
     setRoomCode(null);
     setState(null);
     setSecrets(null);
+    setCountdownEndsAt(null);
     setError(null);
     window.history.replaceState({}, '', '/host');
   };
@@ -229,42 +264,13 @@ export function HostPage() {
               </label>
 
               <label className="space-y-1.5 text-sm">
-                <span className="text-mist">Сезон</span>
-                <select
-                  value={season}
-                  onChange={(e) => setSeason(e.target.value as Season)}
-                  className="w-full"
-                >
-                  <option value="summer">Лето</option>
-                  <option value="autumn">Осень</option>
-                  <option value="winter">Зима</option>
-                  <option value="spring">Весна</option>
-                </select>
-              </label>
-
-              <label className="space-y-1.5 text-sm">
-                <span className="text-mist">Стартовый час (0–23)</span>
+                <span className="text-mist">Дата и время старта</span>
                 <input
-                  type="number"
-                  min={0}
-                  max={23}
-                  value={startHour}
-                  onChange={(e) => setStartHour(Number(e.target.value))}
+                  type="datetime-local"
+                  value={startDatetime}
+                  onChange={(e) => setStartDatetime(e.target.value)}
                   className="w-full"
                 />
-              </label>
-
-              <label className="space-y-1.5 text-sm">
-                <span className="text-mist">Сложность</span>
-                <select
-                  value={difficulty}
-                  onChange={(e) => setDifficulty(e.target.value as Difficulty)}
-                  className="w-full"
-                >
-                  <option value="easy">Лёгкая (+15)</option>
-                  <option value="realistic">Реализм (0)</option>
-                  <option value="hardcore">Хардкор (−15)</option>
-                </select>
               </label>
 
               <label className="space-y-1.5 text-sm">
@@ -327,6 +333,7 @@ export function HostPage() {
   const playersMap = new Map(state.players.map((p) => [p.id, p]));
   const shownRolls = liveRolls.length > 0 ? liveRolls : state.last_public_rolls;
   const infra = state.infrastructure;
+  const reversedChronicle = [...state.chronicle_recent].reverse();
 
   return (
     <div className="min-h-screen bg-void pb-28">
@@ -336,23 +343,13 @@ export function HostPage() {
         connected={connected}
         showConnection
         rightSlot={
-          <div className="flex items-center gap-2">
-            <a
-              href={`/admin123?room=${state.room_code}`}
-              target="_blank"
-              rel="noreferrer"
-              className="hidden sm:inline-flex items-center rounded-xl border border-edge bg-panel px-2.5 py-1.5 text-xs text-mist hover:text-slate-100"
-            >
-              Admin
-            </a>
-            <button
-              type="button"
-              onClick={handleLeaveRoom}
-              className="rounded-xl border border-edge bg-panel px-2.5 py-1.5 text-xs text-mist hover:text-slate-100"
-            >
-              Сменить
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={handleLeaveRoom}
+            className="rounded-xl border border-edge bg-panel px-2.5 py-1.5 text-xs text-mist hover:text-slate-100"
+          >
+            Сменить
+          </button>
         }
       />
 
@@ -362,6 +359,16 @@ export function HostPage() {
             <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>{error}</span>
           </div>
+        )}
+
+        {/* 5-second countdown banner */}
+        {state.phase === 'PLANNING' && countdownRemaining > 0 && (
+          <section className="rounded-2xl border-2 border-amberlamp bg-amberlamp/20 px-5 py-4 flex items-center justify-center gap-3 text-amber-100 shadow-lg animate-pulse">
+            <Timer className="h-6 w-6 text-amberlamp shrink-0" />
+            <span className="text-lg sm:text-xl font-bold">
+              Запуск хода через {countdownRemaining}… — можно успеть отменить на телефоне
+            </span>
+          </section>
         )}
 
         {/* LOBBY */}
@@ -387,18 +394,18 @@ export function HostPage() {
                 <div className="panel p-2.5">
                   <div className="text-mist">Старт</div>
                   <div className="font-medium text-slate-100">
-                    {SEASON_LABEL[state.season]}, {state.display_date}
+                    {state.display_date} ({SEASON_LABEL[state.season]})
                   </div>
                 </div>
                 <div className="panel p-2.5">
-                  <div className="text-mist">Сложность</div>
-                  <div className="font-medium text-slate-100">{DIFFICULTY_LABEL[state.difficulty]}</div>
-                </div>
-                <div className="panel p-2.5">
-                  <div className="text-mist">PvP / Лимит</div>
+                  <div className="text-mist">PvP</div>
                   <div className="font-medium text-slate-100">
-                    {state.pvp_enabled ? 'Вкл' : 'Выкл'} · {state.max_turns} ходов
+                    {state.pvp_enabled ? 'Вкл' : 'Выкл'}
                   </div>
+                </div>
+                <div className="panel p-2.5">
+                  <div className="text-mist">Лимит ходов</div>
+                  <div className="font-medium text-slate-100">{state.max_turns}</div>
                 </div>
               </div>
 
@@ -426,11 +433,7 @@ export function HostPage() {
 
               {state.players.length === 0 ? (
                 <div className="card p-10 text-center text-mist">
-                  Ожидаем игроков. Отсканируйте QR-код на смартфоне или добавьте ботов через{' '}
-                  <a href={`/admin123?room=${state.room_code}`} className="text-amberlamp underline">
-                    /admin123
-                  </a>
-                  .
+                  Ожидаем игроков. Отсканируйте QR-код на смартфоне.
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -456,16 +459,6 @@ export function HostPage() {
                         </span>
                       </div>
 
-                      {p.traits.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {p.traits.map((t) => (
-                            <span key={t} className="badge border-edge bg-panel text-slate-200">
-                              {t}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-
                       <div className="grid grid-cols-3 gap-1.5 text-xs">
                         {SKILL_KEYS.map((sk) => (
                           <div key={sk} className="panel px-2 py-1.5 flex items-center justify-between">
@@ -489,7 +482,7 @@ export function HostPage() {
           </div>
         )}
 
-        {/* IN-GAME WORLD STATUS HEADER (PLANNING / RESOLVING / REVIEW) */}
+        {/* IN-GAME WORLD STATUS HEADER */}
         {state.phase !== 'LOBBY' && state.phase !== 'EPILOGUE' && (
           <section className="card p-5 flex flex-wrap items-center justify-between gap-4">
             <div className="space-y-1">
@@ -547,15 +540,16 @@ export function HostPage() {
                   Арбитр и Рассказчик разыгрывают ход…
                 </h2>
                 <p className="text-sm text-mist">
-                  Публичные броски d100 показаны ниже. Секретные броски видны только на телефонах владельцев.
+                  На ТВ показаны только итоговые публичные броски d100. Натуральный бросок и
+                  модификаторы скрыты.
                 </p>
               </div>
             </div>
 
             {shownRolls.length > 0 && (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                {shownRolls.map((roll) => (
-                  <DiceCard key={roll.roll_id} roll={roll} />
+                {shownRolls.map((roll, idx) => (
+                  <DiceCard key={`${roll.label}-${idx}`} roll={roll} hostSanitized />
                 ))}
               </div>
             )}
@@ -586,11 +580,11 @@ export function HostPage() {
             {state.last_public_rolls.length > 0 && (
               <div className="pt-2 space-y-2">
                 <div className="text-xs uppercase tracking-wider text-mist font-semibold">
-                  Публичные броски d100
+                  Публичные броски d100 (итог)
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                  {state.last_public_rolls.map((roll) => (
-                    <DiceCard key={roll.roll_id} roll={roll} compact />
+                  {state.last_public_rolls.map((roll, idx) => (
+                    <DiceCard key={`${roll.label}-${idx}`} roll={roll} hostSanitized compact />
                   ))}
                 </div>
               </div>
@@ -682,86 +676,94 @@ export function HostPage() {
                     const sq = rd?.squad_id
                       ? state.squads.find((s) => s.id === rd.squad_id)
                       : null;
-                    const displayName = p.entity_type === 'dog' ? p.dog_name || 'Собака' : p.name;
                     return (
                       <div
                         key={p.id}
-                        className={`panel p-3.5 flex items-center justify-between gap-3 ${
+                        className={`panel p-3.5 space-y-2 ${
                           p.status === 'dead' ? 'opacity-60' : ''
                         }`}
                       >
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            {p.entity_type === 'dog' && (
-                              <Dog className="h-4 w-4 text-amberlamp shrink-0" />
-                            )}
-                            <span className="font-semibold text-slate-100 truncate">
-                              {displayName}
-                            </span>
-                            {p.status === 'dead' && (
-                              <span className="badge border-rose-500/40 bg-rose-500/15 text-rose-200">
-                                Погиб
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-semibold text-slate-100 truncate">
+                                {p.name}
                               </span>
-                            )}
-                            {p.status === 'incapacitated' && (
-                              <span className="badge border-amber-500/40 bg-amber-500/15 text-amber-200">
-                                Без сознания
-                              </span>
-                            )}
-                            {p.is_afk && (
-                              <span className="badge border-slate-500/50 bg-slate-700/40 text-slate-300">
-                                AFK
-                              </span>
-                            )}
+                              {p.status === 'dead' && (
+                                <span className="badge border-rose-500/40 bg-rose-500/15 text-rose-200">
+                                  Погиб
+                                </span>
+                              )}
+                              {p.status === 'incapacitated' && (
+                                <span className="badge border-amber-500/40 bg-amber-500/15 text-amber-200">
+                                  Без сознания
+                                </span>
+                              )}
+                              {p.is_afk && (
+                                <span className="badge border-slate-500/50 bg-slate-700/40 text-slate-300">
+                                  AFK
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-xs text-mist flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                              <span>HP {p.hp}</span>
+                              <span>Стресс {p.stress}</span>
+                              {sq && (
+                                <span className="text-amber-200">
+                                  Отряд: {sq.goal_text}
+                                </span>
+                              )}
+                            </div>
                           </div>
-                          <div className="text-xs text-mist flex flex-wrap items-center gap-x-3 gap-y-0.5">
-                            <span>HP {p.hp}</span>
-                            {p.entity_type === 'human' && <span>Стресс {p.stress}</span>}
-                            {sq && (
-                              <span className="text-amber-200">
-                                Отряд: {sq.goal_text}
-                                {rd?.role_tag ? ` (${rd.role_tag})` : ''}
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            {state.phase === 'PLANNING' && p.status === 'active' && !p.is_afk && (
+                              <span
+                                className={`badge ${
+                                  rd?.is_ready
+                                    ? 'border-signal/50 bg-signal/15 text-emerald-200'
+                                    : 'border-edge bg-void text-mist'
+                                }`}
+                              >
+                                {rd?.is_ready ? (
+                                  <>
+                                    <CheckCircle2 className="h-3.5 w-3.5" />
+                                    Готов
+                                  </>
+                                ) : (
+                                  'Думает'
+                                )}
                               </span>
+                            )}
+                            {p.status === 'active' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void runHostAction({
+                                    action: 'toggle_afk',
+                                    player_id: p.id,
+                                    is_afk: !p.is_afk,
+                                  })
+                                }
+                                className="rounded-lg border border-edge bg-void px-2 py-1 text-[11px] text-mist hover:text-slate-100"
+                                title="Переключить статус AFK"
+                              >
+                                AFK
+                              </button>
                             )}
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2 shrink-0">
-                          {state.phase === 'PLANNING' && p.status === 'active' && (
-                            <span
-                              className={`badge ${
-                                rd?.is_ready
-                                  ? 'border-signal/50 bg-signal/15 text-emerald-200'
-                                  : 'border-edge bg-void text-mist'
-                              }`}
-                            >
-                              {rd?.is_ready ? (
-                                <>
-                                  <CheckCircle2 className="h-3.5 w-3.5" />
-                                  Готов
-                                </>
-                              ) : (
-                                'Думает'
-                              )}
-                            </span>
-                          )}
-                          {p.status === 'active' && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void runHostAction({
-                                  action: 'toggle_afk',
-                                  player_id: p.id,
-                                  is_afk: !p.is_afk,
-                                })
-                              }
-                              className="rounded-lg border border-edge bg-void px-2 py-1 text-[11px] text-mist hover:text-slate-100"
-                              title="Переключить статус AFK"
-                            >
-                              AFK
-                            </button>
-                          )}
-                        </div>
+                        {/* Show confirmed action_text ONLY when is_ready == True (no secrets!) */}
+                        {state.phase === 'PLANNING' && rd?.is_ready && !p.is_afk && (
+                          <div className="rounded-lg bg-void/80 border border-edge/80 px-2.5 py-1.5 text-xs text-slate-300">
+                            {rd.action_text && rd.action_text.trim()
+                              ? rd.action_text
+                              : sq
+                              ? 'Помогаю отряду с общей целью'
+                              : '—'}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -782,7 +784,7 @@ export function HostPage() {
                         <div key={sq.id} className="rounded-xl border border-amberlamp/30 bg-amberlamp/5 p-3 text-sm">
                           <div className="font-semibold text-amber-100">{sq.goal_text}</div>
                           <div className="text-xs text-mist mt-0.5">
-                            Лидер: {creator?.name || sq.creator_player_id} · Состав:{' '}
+                            Создатель: {creator?.name || sq.creator_player_id} · Состав:{' '}
                             {members.join(', ') || '—'}
                           </div>
                         </div>
@@ -792,7 +794,7 @@ export function HostPage() {
                 )}
               </section>
 
-              {/* Threats & Chronicle */}
+              {/* Threats */}
               <section className="card p-5 space-y-3">
                 <h3 className="text-lg font-semibold flex items-center gap-2 text-slate-100">
                   <ShieldAlert className="h-5 w-5 text-crimson" />
@@ -821,16 +823,17 @@ export function HostPage() {
                 )}
               </section>
 
+              {/* Chronicle (newest FIRST!) */}
               <section className="card p-5 space-y-3">
                 <h3 className="text-lg font-semibold flex items-center gap-2 text-slate-100">
                   <ScrollText className="h-5 w-5 text-amberlamp" />
-                  Краткая хроника
+                  Краткая хроника (новые сверху)
                 </h3>
-                {state.chronicle_recent.length === 0 ? (
+                {reversedChronicle.length === 0 ? (
                   <p className="text-sm text-mist">Хроника начнёт заполняться после первого хода.</p>
                 ) : (
                   <ul className="space-y-2 text-sm text-slate-200">
-                    {state.chronicle_recent.map((line, idx) => (
+                    {reversedChronicle.map((line, idx) => (
                       <li key={idx} className="panel px-3 py-2">
                         {line}
                       </li>
@@ -888,46 +891,70 @@ export function HostPage() {
                   Локации (округлённые уровни ресурсов)
                 </h3>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {state.locations.map((loc) => (
-                    <div key={loc.id} className="panel p-4 space-y-3">
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-semibold text-slate-50">{loc.name}</span>
-                          {loc.is_base && (
-                            <span className="badge border-amberlamp/40 bg-amberlamp/15 text-amber-200">
-                              База
-                            </span>
+                  {state.locations.map((loc) => {
+                    const occupants = state.players.filter((p) => p.location_id === loc.id);
+                    return (
+                      <div key={loc.id} className="panel p-4 space-y-3">
+                        <div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-semibold text-slate-50">{loc.name}</span>
+                            {loc.is_base && (
+                              <span className="badge border-amberlamp/40 bg-amberlamp/15 text-amber-200">
+                                База
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs text-mist mt-0.5">
+                            {loc.distance_note || loc.type}
+                          </div>
+                        </div>
+
+                        {/* Player occupant badges */}
+                        {occupants.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {occupants.map((occ) => (
+                              <span
+                                key={occ.id}
+                                className={`badge ${
+                                  occ.status === 'dead'
+                                    ? 'border-slate-700 bg-void/60 text-slate-500 line-through'
+                                    : occ.is_afk
+                                    ? 'border-slate-500/40 bg-slate-800/70 text-slate-300'
+                                    : 'border-sky-400/35 bg-sky-500/10 text-sky-100'
+                                }`}
+                              >
+                                {occ.name}
+                                {occ.status === 'dead' ? ' (погиб)' : occ.is_afk ? ' (AFK)' : ''}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap gap-1.5">
+                          <span className={`badge ${RESOURCE_LEVEL_CLASS[loc.food_level]}`}>
+                            Еда: {RESOURCE_LEVEL_LABEL[loc.food_level]}
+                          </span>
+                          <span className={`badge ${RESOURCE_LEVEL_CLASS[loc.water_level]}`}>
+                            Вода: {RESOURCE_LEVEL_LABEL[loc.water_level]}
+                          </span>
+                          <span className={`badge ${RESOURCE_LEVEL_CLASS[loc.meds_level]}`}>
+                            Медикаменты: {RESOURCE_LEVEL_LABEL[loc.meds_level]}
+                          </span>
+                        </div>
+
+                        <div className="text-xs text-mist space-y-0.5">
+                          <div>
+                            Тепло: {SOURCE_LABEL[loc.heat_source] || loc.heat_source} · Вода:{' '}
+                            {SOURCE_LABEL[loc.water_source] || loc.water_source} · Свет:{' '}
+                            {SOURCE_LABEL[loc.power_source] || loc.power_source}
+                          </div>
+                          {loc.stash.length > 0 && (
+                            <div>На месте: {loc.stash.join(', ')}</div>
                           )}
                         </div>
-                        <div className="text-xs text-mist mt-0.5">
-                          {loc.distance_note || loc.type}
-                        </div>
                       </div>
-
-                      <div className="flex flex-wrap gap-1.5">
-                        <span className={`badge ${RESOURCE_LEVEL_CLASS[loc.food_level]}`}>
-                          Еда: {RESOURCE_LEVEL_LABEL[loc.food_level]}
-                        </span>
-                        <span className={`badge ${RESOURCE_LEVEL_CLASS[loc.water_level]}`}>
-                          Вода: {RESOURCE_LEVEL_LABEL[loc.water_level]}
-                        </span>
-                        <span className={`badge ${RESOURCE_LEVEL_CLASS[loc.meds_level]}`}>
-                          Медикаменты: {RESOURCE_LEVEL_LABEL[loc.meds_level]}
-                        </span>
-                      </div>
-
-                      <div className="text-xs text-mist space-y-0.5">
-                        <div>
-                          Тепло: {SOURCE_LABEL[loc.heat_source] || loc.heat_source} · Вода:{' '}
-                          {SOURCE_LABEL[loc.water_source] || loc.water_source} · Свет:{' '}
-                          {SOURCE_LABEL[loc.power_source] || loc.power_source}
-                        </div>
-                        {loc.stash.length > 0 && (
-                          <div>На месте: {loc.stash.join(', ')}</div>
-                        )}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
 
                 {state.vehicles.length > 0 && (
@@ -989,6 +1016,18 @@ export function HostPage() {
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
+              {state.phase === 'PLANNING' && state.has_pending_rolls && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void runHostAction({ action: 'retry_resolve' })}
+                  className="btn-success py-2 text-xs sm:text-sm"
+                >
+                  <RefreshCw className="h-4 w-4" />
+                  Повторить расчёт ИИ (с теми же кубиками)
+                </button>
+              )}
+
               {state.phase === 'PLANNING' && (
                 <button
                   type="button"

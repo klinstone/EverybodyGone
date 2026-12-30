@@ -204,6 +204,14 @@ class Database:
             await conn.commit()
             return int(cursor.lastrowid)
 
+    async def update_turn_rolls(self, turn_id: int, *, rolls_json: str) -> None:
+        async with self._connect() as conn:
+            await conn.execute(
+                "UPDATE turns SET rolls_json = ? WHERE id = ?;",
+                (rolls_json, turn_id),
+            )
+            await conn.commit()
+
     async def complete_turn_record(
         self,
         turn_id: int,

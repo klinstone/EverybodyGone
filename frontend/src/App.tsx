@@ -1,4 +1,4 @@
-import { BookOpen, Monitor, Smartphone, Wrench } from 'lucide-react';
+import { BookOpen, Monitor, Smartphone } from 'lucide-react';
 import { HeaderBar } from './components/HeaderBar';
 import { AdminPage } from './pages/AdminPage';
 import { HostPage } from './pages/HostPage';
@@ -47,32 +47,20 @@ function LandingPage() {
               Смартфон игрока (/play)
             </div>
             <p className="text-sm text-mist">
-              Анкета, отряды, секретные действия и броски, карточка персонажа и режим собаки.
+              Анкета, отряды, секретные действия и броски, итоги хода и карточка персонажа.
             </p>
           </a>
 
           <a
             href="/info"
-            className="card p-5 hover:border-slate-500 transition flex items-start gap-3"
+            className="card p-5 hover:border-slate-500 transition flex items-start gap-3 sm:col-span-2"
           >
             <BookOpen className="h-5 w-5 text-mist mt-0.5 shrink-0" />
             <div>
               <div className="font-semibold text-slate-100">Справка (/info)</div>
               <div className="text-xs text-mist mt-0.5">
-                Канон мира, шкала d100, собака, прокачка и 6 систем инфраструктуры.
-              </div>
-            </div>
-          </a>
-
-          <a
-            href="/admin123"
-            className="card p-5 hover:border-slate-500 transition flex items-start gap-3"
-          >
-            <Wrench className="h-5 w-5 text-mist mt-0.5 shrink-0" />
-            <div>
-              <div className="font-semibold text-slate-100">Отладка и соло-тест (/admin123)</div>
-              <div className="text-xs text-mist mt-0.5">
-                Сырой GameState, логи turns и боты для проверки сценариев.
+                Канон мира, отряды (+3/−3), секретные действия, шкала d100, AFK, лимит 6 предметов
+                и 6 систем инфраструктуры.
               </div>
             </div>
           </a>

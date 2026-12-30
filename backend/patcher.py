@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 
 from backend.models import (
     ActiveThreat,
@@ -11,14 +12,17 @@ from backend.models import (
     Location,
     PatchReport,
     Player,
+    PlayerTurnDelta,
     Vehicle,
 )
 
 CARRIED_LIMIT = 6
 MIN_SKILL_UP_HOURS = 168  # 1 week
-CANON_FACTS_LIMIT = 25
+CANON_FACTS_LIMIT = 35
 CHRONICLE_RECENT_LIMIT = 5
 FREE_WATER_SOURCES = frozenset({"well", "river", "rain_filter"})
+
+_TURN_PREFIX_RE = re.compile(r"^(?:\[Ход\s+\d+\]\s*)+", re.IGNORECASE)
 
 _DEFAULT_INJURY_HOURS = {
     "minor": 24,
@@ -29,6 +33,11 @@ _DEFAULT_INJURY_HOURS = {
 
 def _clamp(value: int, low: int, high: int) -> int:
     return max(low, min(high, value))
+
+
+def strip_turn_prefixes(text: str) -> str:
+    """Strip any leading [Ход N] prefixes echoed by the LLM."""
+    return _TURN_PREFIX_RE.sub("", text.strip()).strip()
 
 
 def _remove_item_fuzzy(items: list[str], query: str) -> str | None:
@@ -53,9 +62,7 @@ def _next_injury_id(player: Player) -> str:
     return f"inj_{n}"
 
 
-def _sync_human_status_from_hp(player: Player) -> None:
-    if player.entity_type != "human":
-        return
+def _sync_player_status_from_hp(player: Player) -> None:
     player.hp = _clamp(player.hp, 0, 100)
     player.stress = _clamp(player.stress, 0, 100)
     if player.hp <= 0:
@@ -65,14 +72,12 @@ def _sync_human_status_from_hp(player: Player) -> None:
         player.status = "incapacitated"
 
 
-def _enforce_dog_invariants(player: Player) -> None:
-    player.status = "active"
-    player.hp = _clamp(player.hp, 1, 100)
-    player.stress = _clamp(player.stress, 0, 100)
-    player.injuries = []
-
-
-def apply_pre_arbiter_tick(state: GameState, step_hours: int) -> list[str]:
+def apply_pre_arbiter_tick(
+    state: GameState,
+    step_hours: int,
+    *,
+    healed_out: dict[str, list[str]] | None = None,
+) -> list[str]:
     """Deterministically consume resources and tick injury timers BEFORE calling Arbiter."""
     warnings: list[str] = []
     if step_hours <= 0:
@@ -81,13 +86,13 @@ def apply_pre_arbiter_tick(state: GameState, step_hours: int) -> list[str]:
     daily_units = math.ceil(step_hours / 24)
     locations_by_id = {loc.id: loc for loc in state.locations}
 
-    # Count active humans per location (dogs do not consume human rations)
-    humans_by_loc: dict[str, int] = {}
+    # Count active players per location (AFK players still consume resources in their location)
+    players_by_loc: dict[str, int] = {}
     for player in state.players:
-        if player.entity_type == "human" and player.status == "active":
-            humans_by_loc[player.location_id] = humans_by_loc.get(player.location_id, 0) + 1
+        if player.status == "active":
+            players_by_loc[player.location_id] = players_by_loc.get(player.location_id, 0) + 1
 
-    for loc_id, count in humans_by_loc.items():
+    for loc_id, count in players_by_loc.items():
         loc = locations_by_id.get(loc_id)
         if loc is None:
             warnings.append(f"pre_tick: location '{loc_id}' not found for resource consumption")
@@ -112,20 +117,21 @@ def apply_pre_arbiter_tick(state: GameState, step_hours: int) -> list[str]:
 
     # Tick injury timers and sync status
     for player in state.players:
-        if player.entity_type == "dog":
-            _enforce_dog_invariants(player)
-            continue
-
         if player.status == "dead":
             continue
 
         remaining: list[Injury] = []
+        healed_names: list[str] = []
         for injury in player.injuries:
             injury.hours_remaining -= step_hours
             if injury.hours_remaining > 0:
                 remaining.append(injury)
+            else:
+                healed_names.append(injury.name)
         player.injuries = remaining
-        _sync_human_status_from_hp(player)
+        if healed_out is not None and healed_names:
+            healed_out.setdefault(player.id, []).extend(healed_names)
+        _sync_player_status_from_hp(player)
 
     return warnings
 
@@ -134,8 +140,10 @@ def apply_arbiter_output(
     state: GameState,
     output: ArbiterOutput,
     step_hours: int,
+    *,
+    pre_healed_injuries: dict[str, list[str]] | None = None,
 ) -> PatchReport:
-    """Safely apply ArbiterOutput with isolated ops and strict invariants."""
+    """Safely apply ArbiterOutput with isolated ops, FIFO canon_facts, and PlayerTurnDelta."""
     warnings: list[str] = []
     applied_ops = 0
     skipped_ops = 0
@@ -145,6 +153,19 @@ def apply_arbiter_output(
     vehicles_by_id = {veh.id: veh for veh in state.vehicles}
     players_by_id = {p.id: p for p in state.players}
     threats_by_id = {t.id: t for t in state.active_threats}
+
+    # Snapshot before-stats for PlayerTurnDelta
+    before_hp = {p.id: p.hp for p in state.players}
+    before_stress = {p.id: p.stress for p in state.players}
+    before_loc = {p.id: p.location_id for p in state.players}
+    deltas: dict[str, PlayerTurnDelta] = {
+        p.id: PlayerTurnDelta(
+            hp_after=p.hp,
+            stress_after=p.stress,
+            injuries_healed=list((pre_healed_injuries or {}).get(p.id, [])),
+        )
+        for p in state.players
+    }
 
     # 1. Location ops first (so new locations exist for player/vehicle moves)
     for op in output.location_ops:
@@ -200,10 +221,17 @@ def apply_arbiter_output(
                     warnings.append(
                         f"location_op '{loc.id}': remove_stash '{query}' not found"
                     )
+
+            # Case-insensitive deduplication for add_stash
+            existing_stash = {item.strip().lower() for item in loc.stash}
             for item in op.add_stash:
                 cleaned = item.strip()
-                if cleaned:
+                if cleaned and cleaned.lower() not in existing_stash:
                     loc.stash.append(cleaned)
+                    existing_stash.add(cleaned.lower())
+
+            if op.clear_features:
+                loc.features = []
 
             existing_features = {f.lower() for f in loc.features}
             for feat in op.add_features:
@@ -280,15 +308,15 @@ def apply_arbiter_output(
                 skipped_ops += 1
                 continue
 
-            # Dead humans stay dead
-            if player.entity_type == "human" and player.status == "dead":
-                warnings.append(
-                    f"player_op: '{player.id}' is already dead, op skipped"
-                )
+            # Dead players stay dead forever
+            if player.status == "dead":
+                warnings.append(f"player_op: '{player.id}' is already dead, op skipped")
                 skipped_ops += 1
                 continue
 
-            # Move (allowed for both humans and dogs if target location exists)
+            delta = deltas[player.id]
+
+            # Move
             if op.move_to_location_id is not None:
                 if op.move_to_location_id in locations_by_id:
                     player.location_id = op.move_to_location_id
@@ -298,60 +326,57 @@ def apply_arbiter_output(
                         f"'{op.move_to_location_id}', move ignored"
                     )
 
-            # Dog immortality & animal-physics invariants (SPEC.md §6.2: ignore hp_delta < 0, injury, dead)
-            if player.entity_type == "dog":
-                if op.hp_delta < 0:
-                    warnings.append(
-                        f"player_op '{player.id}': blocked hp_delta={op.hp_delta} for immortal dog"
-                    )
-                elif op.hp_delta > 0:
-                    player.hp = _clamp(player.hp + op.hp_delta, 1, 100)
-                player.stress = _clamp(player.stress + op.stress_delta, 0, 100)
-                if op.set_status in ("dead", "incapacitated"):
-                    warnings.append(
-                        f"player_op '{player.id}': blocked set_status='{op.set_status}' for immortal dog"
-                    )
-                if op.add_injury_name or op.add_injury_severity:
-                    warnings.append(
-                        f"player_op '{player.id}': blocked injury for dog"
-                    )
-                if op.skill_up is not None:
-                    warnings.append(
-                        f"player_op '{player.id}': blocked skill_up for dog"
-                    )
-                if op.add_carried or op.remove_carried:
-                    warnings.append(
-                        f"player_op '{player.id}': blocked carried items change for dog"
-                    )
-                _enforce_dog_invariants(player)
-                applied_ops += 1
-                continue
-
-            # Human stats
+            # Stats
             was_dead = player.status == "dead"
             player.hp = _clamp(player.hp + op.hp_delta, 0, 100)
             player.stress = _clamp(player.stress + op.stress_delta, 0, 100)
 
-            # Inventory: remove first (fuzzy substring), then add with 6-slot cap (overflow -> stash)
+            current_loc = locations_by_id.get(player.location_id)
+
+            # Inventory: remove_carried -> drop_carried -> add_carried (6-slot cap)
             for query in op.remove_carried:
-                if _remove_item_fuzzy(player.carried, query) is None:
+                removed = _remove_item_fuzzy(player.carried, query)
+                if removed is None:
                     warnings.append(
                         f"player_op '{player.id}': remove_carried '{query}' not found"
                     )
-            current_loc = locations_by_id.get(player.location_id)
+                else:
+                    delta.items_removed.append(removed)
+
+            for query in op.drop_carried:
+                dropped = _remove_item_fuzzy(player.carried, query)
+                if dropped is None:
+                    warnings.append(
+                        f"player_op '{player.id}': drop_carried '{query}' not found"
+                    )
+                else:
+                    if current_loc is not None:
+                        current_loc.stash.append(dropped)
+                        delta.items_dropped.append(dropped)
+                    else:
+                        warnings.append(
+                            f"player_op '{player.id}': drop_carried '{dropped}' location "
+                            f"'{player.location_id}' missing"
+                        )
+                        delta.items_dropped.append(dropped)
+
             for item in op.add_carried:
                 cleaned = item.strip()
                 if not cleaned:
                     continue
                 if len(player.carried) < CARRIED_LIMIT:
                     player.carried.append(cleaned)
+                    delta.items_added.append(cleaned)
                 elif current_loc is not None:
                     current_loc.stash.append(cleaned)
+                    overflow_note = f"{cleaned} (оставлен в: {current_loc.name})"
+                    delta.items_overflowed.append(overflow_note)
                     warnings.append(
                         f"player_op '{player.id}': carried limit ({CARRIED_LIMIT}) reached, "
                         f"'{cleaned}' moved to stash at '{current_loc.id}'"
                     )
                 else:
+                    delta.items_overflowed.append(cleaned)
                     warnings.append(
                         f"player_op '{player.id}': carried limit ({CARRIED_LIMIT}) reached "
                         f"and location '{player.location_id}' missing; '{cleaned}' dropped"
@@ -362,14 +387,16 @@ def apply_arbiter_output(
                 hours = op.add_injury_hours
                 if hours is None or hours <= 0:
                     hours = _DEFAULT_INJURY_HOURS[op.add_injury_severity]
+                inj_name = op.add_injury_name.strip()
                 player.injuries.append(
                     Injury(
                         id=_next_injury_id(player),
-                        name=op.add_injury_name.strip(),
+                        name=inj_name,
                         severity=op.add_injury_severity,
                         hours_remaining=hours,
                     )
                 )
+                delta.injuries_added.append(inj_name)
 
             # Skill up: strictly forbidden if step_hours < 168, max +1 per turn, capped at 3
             if op.skill_up is not None:
@@ -391,6 +418,7 @@ def apply_arbiter_output(
                     else:
                         setattr(player.skills, op.skill_up, cur_val + 1)
                         upgraded_players.add(player.id)
+                        delta.skills_upgraded.append(op.skill_up)
 
             # Status + HP consistency
             if op.set_status is not None:
@@ -409,6 +437,18 @@ def apply_arbiter_output(
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"player_op '{op.player_id}' failed: {exc}")
             skipped_ops += 1
+
+    # Finalize PlayerTurnDelta for every player
+    for p in state.players:
+        d = deltas[p.id]
+        d.hp_delta = p.hp - before_hp[p.id]
+        d.hp_after = p.hp
+        d.stress_delta = p.stress - before_stress[p.id]
+        d.stress_after = p.stress
+        if p.location_id != before_loc[p.id]:
+            dest = locations_by_id.get(p.location_id)
+            d.moved_to_name = dest.name if dest else p.location_id
+    state.last_player_deltas = deltas
 
     # 4. Threat ops
     for op in output.threat_ops:
@@ -465,7 +505,7 @@ def apply_arbiter_output(
         if env.temperature_c is not None:
             state.temperature_c = _clamp(env.temperature_c, -70, 60)
 
-    # 6. Archives & canon facts (deduplicated; canon capped at 25)
+    # 6. Archives & canon facts (deduplicated; FIFO rotation at limit 35)
     existing_archives = {a.lower() for a in state.knowledge_archives}
     for entry in output.add_archives:
         cleaned = entry.strip()
@@ -478,22 +518,22 @@ def apply_arbiter_output(
         cleaned = fact.strip()
         if not cleaned or cleaned.lower() in existing_canon:
             continue
-        if len(state.canon_facts) >= CANON_FACTS_LIMIT:
-            warnings.append(f"canon_facts limit ({CANON_FACTS_LIMIT}) reached; '{cleaned}' ignored")
-            break
+        while len(state.canon_facts) >= CANON_FACTS_LIMIT:
+            evicted = state.canon_facts.pop(0)
+            existing_canon.discard(evicted.lower())
         state.canon_facts.append(cleaned)
         existing_canon.add(cleaned.lower())
 
-    # 7. Public chronicle (last 5 detailed; older moved to archive)
-    chronicle_entry = output.chronicle_public_entry.strip()
+    # 7. Public chronicle (strip echoed [Ход N] prefixes; keep last 5 detailed)
+    chronicle_entry = strip_turn_prefixes(output.chronicle_public_entry)
     if chronicle_entry:
         state.chronicle_recent.append(f"[Ход {state.turn}] {chronicle_entry}")
         while len(state.chronicle_recent) > CHRONICLE_RECENT_LIMIT:
             state.chronicle_archive.append(state.chronicle_recent.pop(0))
 
-    # 8. Secret log (never sent to /host or Narrator)
+    # 8. Secret log (strip echoed [Ход N] prefixes; never sent to /host or Narrator)
     for secret in output.secret_log_entries:
-        cleaned = secret.strip()
+        cleaned = strip_turn_prefixes(secret)
         if cleaned:
             state.secret_log.append(f"[Ход {state.turn}] {cleaned}")
 
@@ -518,33 +558,12 @@ def apply_arbiter_output(
         newly_dead_player_ids=newly_dead_player_ids,
         public_facts=public_facts,
         private_facts=private_facts,
+        player_deltas=deltas,
     )
 
 
-def spawn_dogs_for_dead_players(state: GameState) -> list[str]:
-    """Transition dead humans into immortal dogs for the NEXT turn (SPEC.md §1.7)."""
-    converted: list[str] = []
-    for player in state.players:
-        if player.entity_type == "human" and player.status == "dead":
-            player.former_human_name = player.name
-            player.entity_type = "dog"
-            player.status = "active"
-            player.hp = 100
-            player.stress = 0
-            player.injuries = []
-            player.carried = []
-            if not player.dog_name:
-                player.dog_name = f"Пёс ({player.name})"
-            if not player.dog_description:
-                player.dog_description = "Брошенная дворовая собака, прибившаяся к группе."
-            converted.append(player.id)
-    return converted
-
-
-def all_humans_dead(state: GameState) -> bool:
-    """Return True if there are humans in the party and none are alive (SPEC.md §1.7)."""
-    humans = [p for p in state.players if p.entity_type == "human"]
-    if not humans:
-        # Wait: check if everyone already transitioned to dog!
-        return any(p.entity_type == "dog" for p in state.players)
-    return all(p.status == "dead" for p in humans)
+def all_players_dead(state: GameState) -> bool:
+    """Return True if there are players in the party and every player is dead."""
+    if not state.players:
+        return False
+    return all(p.status == "dead" for p in state.players)

@@ -13,8 +13,53 @@ import {
 import { adminDev, getAdminState, hostAction } from '../api';
 import { HeaderBar } from '../components/HeaderBar';
 import { PHASE_LABEL } from '../labels';
-import type { AdminStateView } from '../types';
+import type { AdminLLMAttempt, AdminStateView } from '../types';
 import { useRoomSocket } from '../useRoomSocket';
+
+function AttemptTable({ title, attempts }: { title: string; attempts?: AdminLLMAttempt[] }) {
+  if (!attempts || attempts.length === 0) return null;
+  return (
+    <div className="space-y-1.5">
+      <div className="text-amberlamp font-semibold">{title}</div>
+      <div className="overflow-x-auto rounded-lg border border-edge bg-surface">
+        <table className="w-full text-left text-[11px] font-mono">
+          <thead className="border-b border-edge text-mist">
+            <tr>
+              <th className="px-2.5 py-1.5">stage</th>
+              <th className="px-2.5 py-1.5">model</th>
+              <th className="px-2.5 py-1.5">mode</th>
+              <th className="px-2.5 py-1.5">http</th>
+              <th className="px-2.5 py-1.5">time</th>
+              <th className="px-2.5 py-1.5">tokens (in/out)</th>
+              <th className="px-2.5 py-1.5 text-amber-200">reasoning_tokens</th>
+              <th className="px-2.5 py-1.5">error</th>
+            </tr>
+          </thead>
+          <tbody>
+            {attempts.map((a, idx) => (
+              <tr key={idx} className="border-b border-edge/50 last:border-0 text-slate-200">
+                <td className="px-2.5 py-1.5">{a.stage}</td>
+                <td className="px-2.5 py-1.5">{a.model}</td>
+                <td className="px-2.5 py-1.5">{a.response_mode}</td>
+                <td className="px-2.5 py-1.5">{a.status_code ?? '—'}</td>
+                <td className="px-2.5 py-1.5">{a.latency_ms} ms</td>
+                <td className="px-2.5 py-1.5">
+                  {a.prompt_tokens ?? '—'} / {a.completion_tokens ?? '—'}
+                </td>
+                <td className="px-2.5 py-1.5 text-amber-200 font-semibold">
+                  {a.reasoning_tokens ?? 0}
+                </td>
+                <td className="px-2.5 py-1.5 text-rose-300 max-w-xs truncate">
+                  {a.error || '—'}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
 
 export function AdminPage() {
   const initialRoom = useMemo(() => {
@@ -81,7 +126,13 @@ export function AdminPage() {
   };
 
   const handleHost = async (
-    action: 'start_game' | 'force_resolve' | 'next_turn' | 'rollback_turn' | 'trigger_epilogue',
+    action:
+      | 'start_game'
+      | 'force_resolve'
+      | 'retry_resolve'
+      | 'next_turn'
+      | 'rollback_turn'
+      | 'trigger_epilogue',
   ) => {
     if (!roomCode) return;
     setBusy(true);
@@ -161,10 +212,17 @@ export function AdminPage() {
                   <Wrench className="h-5 w-5 text-amberlamp" />
                   Инструменты соло-тестирования
                 </h2>
-                <span className="badge border-amberlamp/40 bg-amberlamp/10 text-amber-200">
-                  {PHASE_LABEL[data.state.phase]} · Ход {data.state.turn} ·{' '}
-                  {data.state.elapsed_hours}ч
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {data.state.pending_rolls && (
+                    <span className="badge border-amberlamp/60 bg-amberlamp/20 text-amber-100">
+                      pending_rolls сохранены
+                    </span>
+                  )}
+                  <span className="badge border-amberlamp/40 bg-amberlamp/10 text-amber-200">
+                    {PHASE_LABEL[data.state.phase]} · Ход {data.state.turn} ·{' '}
+                    {data.state.elapsed_hours}ч
+                  </span>
+                </div>
               </div>
 
               <div className="flex flex-wrap gap-2">
@@ -203,6 +261,17 @@ export function AdminPage() {
                 >
                   Force Resolve
                 </button>
+                {data.state.pending_rolls && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleHost('retry_resolve')}
+                    className="btn-success"
+                  >
+                    <RefreshCw className="h-4 w-4" />
+                    Retry Resolve
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={busy}
@@ -248,11 +317,12 @@ export function AdminPage() {
                       >
                         <div className="min-w-0">
                           <div className="font-medium text-slate-100 truncate">
-                            [{p.id}] {p.entity_type === 'dog' ? p.dog_name || p.name : p.name}{' '}
+                            [{p.id}] {p.name}{' '}
                             {p.is_bot && <span className="text-xs text-mist">(бот)</span>}
+                            {p.is_afk && <span className="text-xs text-amber-200"> (AFK)</span>}
                           </div>
                           <div className="text-xs text-mist font-mono truncate">
-                            {p.entity_type}/{p.status} · HP {p.hp} · stress {p.stress} · token:{' '}
+                            {p.status} · HP {p.hp} · stress {p.stress} · loc {p.location_id} · token:{' '}
                             {p.token}
                           </div>
                         </div>
@@ -309,7 +379,7 @@ export function AdminPage() {
 
                 <div>
                   <h3 className="font-semibold text-slate-100 mb-2">
-                    canon_facts ({data.state.canon_facts.length}/25)
+                    canon_facts ({data.state.canon_facts.length}/35)
                   </h3>
                   {data.state.canon_facts.length === 0 ? (
                     <p className="text-xs text-mist">Пусто.</p>
@@ -324,7 +394,7 @@ export function AdminPage() {
               </section>
             </div>
 
-            {/* Turns log (llm_trace_json) */}
+            {/* Turns log (actions, rolls, narrative, llm_trace_json + reasoning_tokens) */}
             <section className="card p-5 space-y-3">
               <h3 className="text-lg font-semibold text-slate-100">
                 Лог ходов (таблица turns · {data.turns.length})
@@ -335,6 +405,21 @@ export function AdminPage() {
                 <div className="space-y-2">
                   {data.turns.map((turn) => {
                     const isOpen = expandedTurn === turn.id;
+                    const trace = turn.llm_trace;
+                    const totalReasoningTokens =
+                      (trace?.arbiter_attempts || []).reduce(
+                        (s, a) => s + (a.reasoning_tokens || 0),
+                        0,
+                      ) +
+                      (trace?.narrator_attempts || []).reduce(
+                        (s, a) => s + (a.reasoning_tokens || 0),
+                        0,
+                      ) +
+                      (trace?.attempts || []).reduce(
+                        (s, a) => s + (a.reasoning_tokens || 0),
+                        0,
+                      );
+
                     return (
                       <div key={turn.id} className="panel overflow-hidden">
                         <button
@@ -342,7 +427,7 @@ export function AdminPage() {
                           onClick={() => setExpandedTurn(isOpen ? null : turn.id)}
                           className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left text-sm"
                         >
-                          <div className="flex items-center gap-3">
+                          <div className="flex items-center gap-3 flex-wrap">
                             <span className="font-mono font-bold text-amber-200">
                               #{turn.id} · Ход {turn.turn_number}
                             </span>
@@ -357,6 +442,11 @@ export function AdminPage() {
                             >
                               {turn.status}
                             </span>
+                            {totalReasoningTokens > 0 && (
+                              <span className="badge border-amberlamp/40 bg-amberlamp/10 text-amber-200 font-mono">
+                                reasoning: {totalReasoningTokens} tok
+                              </span>
+                            )}
                           </div>
                           <div className="flex items-center gap-2 text-xs text-mist">
                             <span className="hidden sm:inline font-mono">{turn.created_at}</span>
@@ -370,6 +460,24 @@ export function AdminPage() {
 
                         {isOpen && (
                           <div className="border-t border-edge p-4 space-y-3 bg-void text-xs font-mono">
+                            <AttemptTable
+                              title="Попытки Арбитра"
+                              attempts={trace?.arbiter_attempts}
+                            />
+                            <AttemptTable
+                              title="Попытки Рассказчика"
+                              attempts={trace?.narrator_attempts}
+                            />
+                            <AttemptTable
+                              title="Попытки (ошибка)"
+                              attempts={trace?.attempts}
+                            />
+                            <div>
+                              <div className="text-amberlamp font-semibold mb-1">actions_json</div>
+                              <pre className="overflow-x-auto max-h-60 rounded-lg border border-edge bg-surface p-3 text-slate-200">
+                                {JSON.stringify(turn.actions, null, 2)}
+                              </pre>
+                            </div>
                             <div>
                               <div className="text-amberlamp font-semibold mb-1">rolls_json</div>
                               <pre className="overflow-x-auto max-h-60 rounded-lg border border-edge bg-surface p-3 text-slate-200">

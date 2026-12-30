@@ -1,5 +1,4 @@
 import type {
-  Difficulty,
   GamePhase,
   ResourceLevel,
   RollBand,
@@ -15,13 +14,6 @@ export const STEP_OPTIONS: Array<{ hours: number; label: string; short: string }
   { hours: 72, label: '3 дня', short: '3д' },
   { hours: 168, label: '1 неделя', short: '1нед' },
   { hours: 720, label: '1 месяц', short: '1мес' },
-];
-
-export const ROLE_TAGS: string[] = [
-  'Помогаю',
-  'За рулём',
-  'На стрёме',
-  'Ищу припасы',
 ];
 
 export const SKILL_LABELS: Record<SkillKey, string> = {
@@ -72,12 +64,6 @@ export const TIME_OF_DAY_LABEL: Record<TimeOfDay, string> = {
   night: 'Ночь',
 };
 
-export const DIFFICULTY_LABEL: Record<Difficulty, string> = {
-  easy: 'Лёгкая (+15)',
-  realistic: 'Реализм (0)',
-  hardcore: 'Хардкор (−15)',
-};
-
 export const PHASE_LABEL: Record<GamePhase, string> = {
   LOBBY: 'Лобби',
   PLANNING: 'Планирование',
@@ -118,7 +104,7 @@ export const INFRA_VALUE_LABEL: Record<string, string> = {
   canned_only: 'Только консервы',
   degrading: 'Стареет',
   unreliable: 'Ненадёжно',
-  gelled: 'Загустел (мороз)',
+  gelled: 'Загустел (−30°C)',
   dead: 'Непригодно',
   viable: 'Норма',
   low_evaporation_cold: 'Слабо испаряется',
@@ -167,7 +153,18 @@ export function infraToneClass(value: string): string {
   if (['online', 'fresh', 'viable'].includes(value)) {
     return 'text-emerald-300 border-emerald-500/35 bg-emerald-500/10';
   }
-  if (['unstable', 'degraded', 'cooling', 'low_pressure', 'perishables_spoiling', 'degrading', 'low_evaporation_cold', 'unreliable'].includes(value)) {
+  if (
+    [
+      'unstable',
+      'degraded',
+      'cooling',
+      'low_pressure',
+      'perishables_spoiling',
+      'degrading',
+      'low_evaporation_cold',
+      'unreliable',
+    ].includes(value)
+  ) {
     return 'text-amber-200 border-amber-400/35 bg-amber-500/10';
   }
   return 'text-rose-200 border-rose-500/40 bg-rose-500/15';

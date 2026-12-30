@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Dog,
+  Edit3,
   Heart,
   Loader2,
   Lock,
   Plus,
   Send,
   Shield,
-  Sparkles,
+  Timer,
   Trash2,
   Users,
   X,
@@ -18,29 +19,26 @@ import {
 import {
   createSquad,
   deleteSquad,
+  editSquad,
   getRoomState,
   joinRoom,
   joinSquad,
+  kickFromSquad,
   submitTurn,
   updateProfile,
 } from '../api';
 import { DiceCard } from '../components/DiceCard';
 import { HeaderBar } from '../components/HeaderBar';
-import {
-  PHASE_LABEL,
-  ROLE_TAGS,
-  SKILL_KEYS,
-  SKILL_LABELS,
-  stepHoursLabel,
-} from '../labels';
+import { PHASE_LABEL, SKILL_KEYS, SKILL_LABELS, stepHoursLabel } from '../labels';
 import type {
-  DogStateView,
+  CountdownStartedEvent,
   Gender,
   PlayerSkills,
   PlayerStateView,
-  PlayStateView,
+  PlayerTurnDelta,
   RollResult,
   RollsReadyEvent,
+  SkillKey,
 } from '../types';
 import { useRoomSocket } from '../useRoomSocket';
 
@@ -50,17 +48,11 @@ const STORAGE_TOKEN = 'ew_play_token';
 interface DraftData {
   action_text: string;
   secret_intent: string;
-  role_tag: string;
-  dog_sense_mode: 'hint' | 'buff';
-  dog_sense_target_id: string;
 }
 
 const DEFAULT_DRAFT: DraftData = {
   action_text: '',
   secret_intent: '',
-  role_tag: 'Помогаю',
-  dog_sense_mode: 'hint',
-  dog_sense_target_id: '',
 };
 
 const EMPTY_SKILLS: PlayerSkills = {
@@ -76,45 +68,172 @@ function draftKey(room: string, token: string): string {
   return `ew_draft_${room}_${token}`;
 }
 
+function formatSigned(n: number): string {
+  return n > 0 ? `+${n}` : `${n}`;
+}
+
+function TurnDeltaCard({ delta }: { delta: PlayerTurnDelta }) {
+  const hasAny =
+    delta.hp_delta !== 0 ||
+    delta.stress_delta !== 0 ||
+    delta.items_added.length > 0 ||
+    delta.items_removed.length > 0 ||
+    delta.items_dropped.length > 0 ||
+    delta.items_overflowed.length > 0 ||
+    delta.injuries_added.length > 0 ||
+    delta.injuries_healed.length > 0 ||
+    delta.skills_upgraded.length > 0 ||
+    Boolean(delta.moved_to_name);
+
+  if (!hasAny) return null;
+
+  return (
+    <div className="space-y-3">
+      {delta.items_overflowed.length > 0 && (
+        <div className="rounded-2xl border-2 border-amberlamp/70 bg-amberlamp/15 p-3.5 text-sm text-amber-100 flex items-start gap-2.5">
+          <AlertTriangle className="h-5 w-5 text-amberlamp shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <div className="font-semibold">Инвентарь полон (6/6)</div>
+            <ul className="list-disc pl-4 space-y-0.5 text-xs sm:text-sm">
+              {delta.items_overflowed.map((item, idx) => (
+                <li key={idx}>Предмет {item}</li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+
+      <div className="card p-4 space-y-2 text-xs sm:text-sm">
+        <div className="text-xs font-semibold uppercase tracking-wider text-mist">
+          Что изменилось за ход
+        </div>
+        <div className="space-y-1.5 text-slate-200">
+          {delta.hp_delta !== 0 && (
+            <div>
+              HP:{' '}
+              <span className={delta.hp_delta > 0 ? 'text-emerald-300 font-mono' : 'text-rose-300 font-mono'}>
+                {formatSigned(delta.hp_delta)}
+              </span>{' '}
+              (стало <span className="font-mono">{delta.hp_after}</span>)
+            </div>
+          )}
+          {delta.stress_delta !== 0 && (
+            <div>
+              Стресс:{' '}
+              <span className={delta.stress_delta > 0 ? 'text-amber-300 font-mono' : 'text-emerald-300 font-mono'}>
+                {formatSigned(delta.stress_delta)}
+              </span>{' '}
+              (стало <span className="font-mono">{delta.stress_after}</span>)
+            </div>
+          )}
+          {delta.moved_to_name && (
+            <div>
+              Переход: <span className="text-sky-200 font-medium">{delta.moved_to_name}</span>
+            </div>
+          )}
+          {delta.items_added.length > 0 && (
+            <div>
+              Получено: <span className="text-emerald-200">{delta.items_added.join(', ')}</span>
+            </div>
+          )}
+          {delta.items_removed.length > 0 && (
+            <div>
+              Потрачено/утеряно:{' '}
+              <span className="text-rose-200">{delta.items_removed.join(', ')}</span>
+            </div>
+          )}
+          {delta.items_dropped.length > 0 && (
+            <div>
+              Выложено в локацию:{' '}
+              <span className="text-slate-300">{delta.items_dropped.join(', ')}</span>
+            </div>
+          )}
+          {delta.injuries_added.length > 0 && (
+            <div>
+              Новые травмы:{' '}
+              <span className="text-rose-300">{delta.injuries_added.join(', ')}</span>
+            </div>
+          )}
+          {delta.injuries_healed.length > 0 && (
+            <div>
+              Зажили травмы:{' '}
+              <span className="text-emerald-300">{delta.injuries_healed.join(', ')}</span>
+            </div>
+          )}
+          {delta.skills_upgraded.length > 0 && (
+            <div>
+              Повышены навыки:{' '}
+              <span className="text-amber-200 font-medium">
+                {delta.skills_upgraded
+                  .map((sk) => SKILL_LABELS[sk as SkillKey] || sk)
+                  .join(', ')}
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function PlayPage() {
   const initialParams = useMemo(() => {
     const p = new URLSearchParams(window.location.search);
     const urlRoom = (p.get('room') || '').toUpperCase().trim();
     const urlToken = (p.get('token') || '').trim();
-    const room = urlRoom || (localStorage.getItem(STORAGE_ROOM) || '').toUpperCase().trim();
-    const token = urlToken || (localStorage.getItem(STORAGE_TOKEN) || '').trim();
-    return { room, token, hasUrlToken: Boolean(urlToken) };
+    const storedRoom = (localStorage.getItem(STORAGE_ROOM) || '').toUpperCase().trim();
+    const storedToken = (localStorage.getItem(STORAGE_TOKEN) || '').trim();
+    const room = urlRoom || storedRoom;
+    const token = urlToken || (room === storedRoom ? storedToken : '');
+    return { room, token };
   }, []);
 
   const [roomCode, setRoomCode] = useState(initialParams.room);
-  const [token, setToken] = useState(initialParams.hasUrlToken ? initialParams.token : (initialParams.room === (localStorage.getItem(STORAGE_ROOM) || '').toUpperCase().trim() ? initialParams.token : ''));
-  const [state, setState] = useState<PlayStateView | null>(null);
+  const [token, setToken] = useState(initialParams.token);
+  const [state, setState] = useState<PlayerStateView | null>(null);
   const [livePublicRoll, setLivePublicRoll] = useState<RollResult | null>(null);
   const [liveSecretRoll, setLiveSecretRoll] = useState<RollResult | null>(null);
+  const [countdownEndsAt, setCountdownEndsAt] = useState<number | null>(null);
+  const [countdownRemaining, setCountdownRemaining] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Join / profile fields
+  // Join / profile fields (gender starts strictly null!)
   const [name, setName] = useState('');
   const [age, setAge] = useState('');
-  const [gender, setGender] = useState<Gender>('M');
-  const [traitsInput, setTraitsInput] = useState('');
+  const [gender, setGender] = useState<Gender | null>(null);
   const [personalGoal, setPersonalGoal] = useState('');
   const [skills, setSkills] = useState<PlayerSkills>({ ...EMPTY_SKILLS });
   const [carriedInput, setCarriedInput] = useState('');
   const [editingLobby, setEditingLobby] = useState(false);
-
-  // Dog profile fields
-  const [dogNameInput, setDogNameInput] = useState('');
-  const [dogDescInput, setDogDescInput] = useState('');
 
   // Planning draft & UI state
   const [draft, setDraft] = useState<DraftData>(DEFAULT_DRAFT);
   const [secretOpen, setSecretOpen] = useState(false);
   const [newSquadGoal, setNewSquadGoal] = useState('');
   const [showSquadCreate, setShowSquadCreate] = useState(false);
+  const [editingSquadId, setEditingSquadId] = useState<string | null>(null);
+  const [editSquadGoal, setEditSquadGoal] = useState('');
 
-  // Load draft from localStorage when session ready
+  useEffect(() => {
+    if (!countdownEndsAt) {
+      setCountdownRemaining(0);
+      return;
+    }
+    const tick = () => {
+      const leftMs = countdownEndsAt - Date.now();
+      if (leftMs <= 0) {
+        setCountdownRemaining(0);
+        setCountdownEndsAt(null);
+      } else {
+        setCountdownRemaining(Math.ceil(leftMs / 1000));
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 150);
+    return () => window.clearInterval(timer);
+  }, [countdownEndsAt]);
+
   useEffect(() => {
     if (!roomCode || !token) return;
     localStorage.setItem(STORAGE_ROOM, roomCode);
@@ -123,13 +242,16 @@ export function PlayPage() {
       const saved = localStorage.getItem(draftKey(roomCode, token));
       if (saved) {
         const parsed = JSON.parse(saved) as Partial<DraftData>;
-        setDraft({ ...DEFAULT_DRAFT, ...parsed });
+        setDraft({
+          action_text: parsed.action_text || '',
+          secret_intent: parsed.secret_intent || '',
+        });
         if (parsed.secret_intent) setSecretOpen(true);
       }
     } catch {
       // ignore corrupted draft
     }
-    void getRoomState<PlayStateView>(roomCode, 'player', token)
+    void getRoomState<PlayerStateView>(roomCode, 'player', token)
       .then((data) => {
         setState(data);
         hydrateFromState(data);
@@ -142,82 +264,69 @@ export function PlayPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [roomCode, token]);
 
-  // Persist draft on change
   useEffect(() => {
     if (!roomCode || !token) return;
     localStorage.setItem(draftKey(roomCode, token), JSON.stringify(draft));
   }, [roomCode, token, draft]);
 
-  const hydrateFromState = (data: PlayStateView) => {
-    if (data.role_view === 'dog') {
-      setDogNameInput((prev) => prev || data.me.dog_name || '');
-      setDogDescInput((prev) => prev || data.me.dog_description || '');
-      if (data.my_submission.action_text || data.my_submission.dog_sense_mode) {
-        setDraft((prev) => ({
-          ...prev,
-          action_text: prev.action_text || data.my_submission.action_text,
-          dog_sense_mode: data.my_submission.dog_sense_mode || prev.dog_sense_mode,
-          dog_sense_target_id:
-            data.my_submission.dog_sense_target_id || prev.dog_sense_target_id,
-        }));
-      }
-    } else {
-      setName((prev) => prev || data.me.name);
-      setAge((prev) => prev || (data.me.age ? String(data.me.age) : ''));
-      if (data.me.gender) setGender(data.me.gender);
-      setTraitsInput((prev) => prev || data.me.traits.join(', '));
-      setPersonalGoal((prev) => prev || data.me.personal_goal || '');
-      setCarriedInput((prev) => prev || data.me.carried.join(', '));
-      if (data.my_submission.action_text || data.my_submission.secret_intent) {
-        setDraft((prev) => ({
-          ...prev,
-          action_text: prev.action_text || data.my_submission.action_text,
-          secret_intent: prev.secret_intent || data.my_submission.secret_intent,
-          role_tag: data.my_submission.role_tag || prev.role_tag,
-        }));
-        if (data.my_submission.secret_intent) setSecretOpen(true);
-      }
+  const hydrateFromState = (data: PlayerStateView) => {
+    setName((prev) => prev || data.me.name);
+    setAge((prev) => prev || (data.me.age ? String(data.me.age) : ''));
+    if (data.me.gender) setGender(data.me.gender);
+    setPersonalGoal((prev) => prev || data.me.personal_goal || '');
+    setCarriedInput((prev) => prev || data.me.carried.join(', '));
+    if (data.my_submission.action_text || data.my_submission.secret_intent) {
+      setDraft((prev) => ({
+        action_text: prev.action_text || data.my_submission.action_text,
+        secret_intent: prev.secret_intent || data.my_submission.secret_intent,
+      }));
+      if (data.my_submission.secret_intent) setSecretOpen(true);
     }
   };
 
-  const handleWsState = useCallback((next: PlayStateView) => {
+  const handleWsState = useCallback((next: PlayerStateView) => {
     setState((prev) => {
-      // Clear local draft on transition into a fresh PLANNING turn
       if (prev && prev.phase === 'REVIEW' && next.phase === 'PLANNING') {
         setDraft(DEFAULT_DRAFT);
         setSecretOpen(false);
         setLivePublicRoll(null);
         setLiveSecretRoll(null);
+        setEditingSquadId(null);
       }
       return next;
     });
+    if (next.phase !== 'PLANNING') {
+      setCountdownEndsAt(null);
+    }
     if (next.phase !== 'RESOLVING') {
       setLivePublicRoll(null);
       setLiveSecretRoll(null);
     }
-    if (next.role_view === 'dog') {
-      setDogNameInput((prev) => prev || next.me.dog_name || '');
-      setDogDescInput((prev) => prev || next.me.dog_description || '');
-    }
     setError(null);
   }, []);
 
-  const handleRollsReady = useCallback(
-    (ev: RollsReadyEvent) => {
-      if (!state || state.role_view === 'dog') return;
-      const mine = ev.public_rolls.find((r) => r.participant_ids.includes(state.me.id)) || null;
-      setLivePublicRoll(mine);
-      setLiveSecretRoll(ev.secret_roll ?? null);
-    },
-    [state],
-  );
+  const handleRollsReady = useCallback((ev: RollsReadyEvent) => {
+    setLivePublicRoll(ev.my_public_roll ?? null);
+    setLiveSecretRoll(ev.secret_roll ?? null);
+  }, []);
 
-  const { connected } = useRoomSocket<PlayStateView>({
+  const handleCountdownStarted = useCallback((ev: CountdownStartedEvent) => {
+    const parsed = Date.parse(ev.ends_at);
+    setCountdownEndsAt(Number.isFinite(parsed) ? parsed : Date.now() + ev.seconds * 1000);
+  }, []);
+
+  const handleCountdownCancelled = useCallback(() => {
+    setCountdownEndsAt(null);
+  }, []);
+
+  const { connected } = useRoomSocket<PlayerStateView>({
     roomCode: token ? roomCode : null,
     role: 'player',
     token: token || null,
     onState: handleWsState,
     onRollsReady: handleRollsReady,
+    onCountdownStarted: handleCountdownStarted,
+    onCountdownCancelled: handleCountdownCancelled,
     onError: useCallback((msg: string) => setError(msg), []),
   });
 
@@ -235,6 +344,10 @@ export function PlayPage() {
       setError('Введите код комнаты');
       return;
     }
+    if (!gender) {
+      setError('Пожалуйста, выберите пол (М или Ж)');
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -242,7 +355,6 @@ export function PlayPage() {
         name: name.trim(),
         age: age ? Number(age) : null,
         gender,
-        traits: parseList(traitsInput, 3),
         personal_goal: personalGoal.trim() || null,
         skills,
         carried: parseList(carriedInput, 6),
@@ -257,9 +369,12 @@ export function PlayPage() {
     }
   };
 
-  const handleSaveHumanProfile = async (e: FormEvent) => {
+  const handleSaveProfile = async (e: FormEvent) => {
     e.preventDefault();
-    if (!roomCode || !token) return;
+    if (!roomCode || !token || !gender) {
+      setError('Выберите пол (М или Ж)');
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -268,7 +383,6 @@ export function PlayPage() {
         name: name.trim(),
         age: age ? Number(age) : null,
         gender,
-        traits: parseList(traitsInput, 3),
         personal_goal: personalGoal.trim() || null,
         skills,
         carried: parseList(carriedInput, 6),
@@ -282,51 +396,19 @@ export function PlayPage() {
     }
   };
 
-  const handleSaveDogProfile = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!roomCode || !token) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await updateProfile(roomCode, {
-        token,
-        dog_name: dogNameInput.trim(),
-        dog_description: dogDescInput.trim(),
-      });
-      setState(res.state);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Не удалось сохранить кличку');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleSubmitTurn = async (isReady: boolean) => {
     if (!roomCode || !token || !state) return;
     setBusy(true);
     setError(null);
     try {
-      if (state.role_view === 'dog') {
-        const res = await submitTurn(roomCode, {
-          token,
-          action_text: draft.action_text,
-          dog_sense_mode: draft.dog_sense_mode,
-          dog_sense_target_id:
-            draft.dog_sense_mode === 'buff' ? draft.dog_sense_target_id || null : null,
-          is_ready: isReady,
-        });
-        setState(res.state);
-      } else {
-        const res = await submitTurn(roomCode, {
-          token,
-          squad_id: state.my_submission.squad_id,
-          role_tag: state.my_submission.squad_id ? draft.role_tag : null,
-          action_text: draft.action_text,
-          secret_intent: draft.secret_intent,
-          is_ready: isReady,
-        });
-        setState(res.state);
-      }
+      const res = await submitTurn(roomCode, {
+        token,
+        squad_id: state.my_submission.squad_id,
+        action_text: draft.action_text,
+        secret_intent: draft.secret_intent,
+        is_ready: isReady,
+      });
+      setState(res.state);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка отправки хода');
     } finally {
@@ -402,32 +484,30 @@ export function PlayPage() {
               </label>
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              {(['M', 'F'] as Gender[]).map((g) => (
-                <button
-                  key={g}
-                  type="button"
-                  onClick={() => setGender(g)}
-                  className={`btn ${
-                    gender === g
-                      ? 'bg-amberlamp/20 border border-amberlamp text-amber-100'
-                      : 'bg-panel border border-edge text-mist'
-                  }`}
-                >
-                  {g === 'M' ? 'Мужчина (М)' : 'Женщина (Ж)'}
-                </button>
-              ))}
+            <div className="space-y-1.5">
+              <div className="text-xs text-mist">
+                Пол (обязательно — для правильного рода в тексте)
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {(['M', 'F'] as Gender[]).map((g) => (
+                  <button
+                    key={g}
+                    type="button"
+                    onClick={() => setGender(g)}
+                    className={`btn ${
+                      gender === g
+                        ? 'bg-amberlamp/20 border border-amberlamp text-amber-100'
+                        : 'bg-panel border border-edge text-mist'
+                    }`}
+                  >
+                    {g === 'M' ? 'Мужчина (М)' : 'Женщина (Ж)'}
+                  </button>
+                ))}
+              </div>
+              {!gender && (
+                <p className="text-[11px] text-amber-300">Выберите М или Ж, чтобы продолжить.</p>
+              )}
             </div>
-
-            <label className="block space-y-1 text-sm">
-              <span className="text-mist">Черты (1–3 через запятую)</span>
-              <input
-                value={traitsInput}
-                onChange={(e) => setTraitsInput(e.target.value)}
-                placeholder="Спокойный, упрямый"
-                className="w-full"
-              />
-            </label>
 
             <label className="block space-y-1 text-sm">
               <span className="text-mist">Личная цель (необязательно, скрыта от ТВ)</span>
@@ -489,7 +569,11 @@ export function PlayPage() {
               />
             </label>
 
-            <button type="submit" disabled={busy} className="btn-primary w-full text-base">
+            <button
+              type="submit"
+              disabled={busy || !gender}
+              className="btn-primary w-full text-base"
+            >
               {busy ? <Loader2 className="h-5 w-5 animate-spin" /> : 'Войти в комнату'}
             </button>
           </form>
@@ -499,20 +583,20 @@ export function PlayPage() {
   }
 
   // ------------------------------------------------------------------
-  // AUTHENTICATED VIEW (human or dog)
+  // AUTHENTICATED VIEW
   // ------------------------------------------------------------------
-  const isDog = state.role_view === 'dog';
-  const dogState = isDog ? (state as DogStateView) : null;
-  const humanState = !isDog ? (state as PlayerStateView) : null;
-  const mySquad =
-    humanState?.my_submission.squad_id
-      ? state.squads.find((s) => s.id === humanState.my_submission.squad_id) || null
-      : null;
+  const mySquad = state.my_submission.squad_id
+    ? state.squads.find((s) => s.id === state.my_submission.squad_id) || null
+    : null;
+  const playersMap = new Map(state.players.map((p) => [p.id, p]));
+  const hasSubmittedText = Boolean(
+    state.my_submission.action_text.trim() || state.my_submission.secret_intent.trim(),
+  );
 
   return (
     <div className="min-h-screen bg-void pb-10">
       <HeaderBar
-        title={isDog ? dogState?.me.dog_name || 'СОБАКА' : humanState?.me.name || 'ИГРОК'}
+        title={state.me.name}
         roomCode={state.room_code}
         connected={connected}
         showConnection
@@ -528,7 +612,6 @@ export function PlayPage() {
       />
 
       <main className="mx-auto max-w-md px-4 py-5 space-y-4">
-        {/* Compact status bar */}
         <div className="flex items-center justify-between gap-2 text-xs">
           <span className="badge border-amberlamp/40 bg-amberlamp/15 text-amber-200">
             {PHASE_LABEL[state.phase]} · Ход{' '}
@@ -545,15 +628,36 @@ export function PlayPage() {
           </div>
         )}
 
-        {/* LOBBY (human only) */}
-        {state.phase === 'LOBBY' && humanState && (
+        {/* Prominent 5-second countdown alert with instant Cancel button */}
+        {state.phase === 'PLANNING' && countdownRemaining > 0 && (
+          <div className="rounded-2xl border-2 border-amberlamp bg-amberlamp/20 p-4 space-y-3 text-center">
+            <div className="flex items-center justify-center gap-2 text-amber-100 font-bold text-base">
+              <Timer className="h-5 w-5 text-amberlamp" />
+              Запуск хода через {countdownRemaining}…
+            </div>
+            {state.my_submission.is_ready && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleSubmitTurn(false)}
+                className="btn-danger w-full font-semibold"
+              >
+                <X className="h-4 w-4" />
+                Отменить готовность
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* LOBBY */}
+        {state.phase === 'LOBBY' && (
           <div className="card p-5 space-y-4">
             <div className="flex items-center justify-between">
               <h2 className="text-lg font-bold text-slate-50">Ожидаем старт на ТВ</h2>
               <button
                 type="button"
                 onClick={() => {
-                  setSkills(humanState.me.skills);
+                  setSkills(state.me.skills);
                   setEditingLobby((v) => !v);
                 }}
                 className="text-xs text-amberlamp underline"
@@ -565,18 +669,17 @@ export function PlayPage() {
             {!editingLobby ? (
               <div className="space-y-3 text-sm">
                 <div className="panel p-3.5 space-y-1">
-                  <div className="font-semibold text-slate-100">{humanState.me.name}</div>
-                  <div className="text-xs text-mist">
-                    Черты: {humanState.me.traits.join(', ') || 'нет'}
+                  <div className="font-semibold text-slate-100">
+                    {state.me.name} ({state.me.gender === 'M' ? 'М' : state.me.gender === 'F' ? 'Ж' : '—'})
                   </div>
-                  {humanState.me.personal_goal && (
+                  {state.me.personal_goal && (
                     <div className="text-xs text-amber-200">
-                      Личная цель: {humanState.me.personal_goal}
+                      Личная цель: {state.me.personal_goal}
                     </div>
                   )}
                   <div className="text-xs text-slate-300">
-                    Вещи ({humanState.me.carried.length}/6):{' '}
-                    {humanState.me.carried.join(', ') || 'пусто'}
+                    Вещи ({state.me.carried.length}/6):{' '}
+                    {state.me.carried.join(', ') || 'пусто'}
                   </div>
                 </div>
                 <div className="text-xs text-mist text-center">
@@ -584,19 +687,29 @@ export function PlayPage() {
                 </div>
               </div>
             ) : (
-              <form onSubmit={handleSaveHumanProfile} className="space-y-3">
+              <form onSubmit={handleSaveProfile} className="space-y-3">
                 <input
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="Имя"
                   className="w-full"
                 />
-                <input
-                  value={traitsInput}
-                  onChange={(e) => setTraitsInput(e.target.value)}
-                  placeholder="Черты (до 3)"
-                  className="w-full"
-                />
+                <div className="grid grid-cols-2 gap-2">
+                  {(['M', 'F'] as Gender[]).map((g) => (
+                    <button
+                      key={g}
+                      type="button"
+                      onClick={() => setGender(g)}
+                      className={`btn py-2 text-xs ${
+                        gender === g
+                          ? 'bg-amberlamp/20 border border-amberlamp text-amber-100'
+                          : 'bg-panel border border-edge text-mist'
+                      }`}
+                    >
+                      {g === 'M' ? 'Мужчина (М)' : 'Женщина (Ж)'}
+                    </button>
+                  ))}
+                </div>
                 <input
                   value={personalGoal}
                   onChange={(e) => setPersonalGoal(e.target.value)}
@@ -637,7 +750,7 @@ export function PlayPage() {
                     </div>
                   ))}
                 </div>
-                <button type="submit" disabled={busy} className="btn-primary w-full">
+                <button type="submit" disabled={busy || !gender} className="btn-primary w-full">
                   Сохранить
                 </button>
               </form>
@@ -645,152 +758,15 @@ export function PlayPage() {
           </div>
         )}
 
-        {/* PLANNING — DOG MODE */}
-        {state.phase === 'PLANNING' && dogState && (
-          <div className="space-y-4">
-            <div className="card p-4 space-y-3 border-amberlamp/40 bg-amberlamp/5">
-              <div className="flex items-center gap-2 text-amber-200 font-semibold">
-                <Dog className="h-5 w-5" />
-                <span>Режим собаки · бессмертный спутник</span>
-              </div>
-              <p className="text-xs text-mist">
-                Собака не кидает кубик, не получает травм и не может умереть. Действуй в рамках
-                физики животного: запахи, разведка, охрана, отвлечение.
-              </p>
-
-              <form onSubmit={handleSaveDogProfile} className="space-y-2.5">
-                <input
-                  value={dogNameInput}
-                  onChange={(e) => setDogNameInput(e.target.value)}
-                  placeholder="Кличка собаки (например, Рекс)"
-                  className="w-full"
-                />
-                <input
-                  value={dogDescInput}
-                  onChange={(e) => setDogDescInput(e.target.value)}
-                  placeholder="Краткое описание (порода, окрас)"
-                  className="w-full"
-                />
-                <button type="submit" disabled={busy} className="btn-secondary w-full text-xs">
-                  Сохранить кличку и описание
-                </button>
-              </form>
-            </div>
-
-            <div className="card p-4 space-y-4">
-              <div className="space-y-2">
-                <div className="text-sm font-semibold text-slate-100 flex items-center gap-1.5">
-                  <Sparkles className="h-4 w-4 text-amberlamp" />
-                  Выбор «Чутья» на ход
-                </div>
-                <div className="grid grid-cols-1 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setDraft((d) => ({ ...d, dog_sense_mode: 'hint' }))}
-                    className={`rounded-xl border p-3 text-left text-sm transition ${
-                      draft.dog_sense_mode === 'hint'
-                        ? 'border-amberlamp bg-amberlamp/15 text-amber-100'
-                        : 'border-edge bg-panel text-mist'
-                    }`}
-                  >
-                    <div className="font-semibold">Подсказка о рисках</div>
-                    <div className="text-xs opacity-80">
-                      Скрытая подсказка о ближайшей угрозе или поломке (только на этот телефон)
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setDraft((d) => ({
-                        ...d,
-                        dog_sense_mode: 'buff',
-                        dog_sense_target_id:
-                          d.dog_sense_target_id || dogState.same_location_allies[0]?.id || '',
-                      }))
-                    }
-                    disabled={dogState.same_location_allies.length === 0}
-                    className={`rounded-xl border p-3 text-left text-sm transition disabled:opacity-40 ${
-                      draft.dog_sense_mode === 'buff'
-                        ? 'border-signal bg-signal/15 text-emerald-100'
-                        : 'border-edge bg-panel text-mist'
-                    }`}
-                  >
-                    <div className="font-semibold">Дать +10 союзнику</div>
-                    <div className="text-xs opacity-80">
-                      Поддержка живого игрока в той же локации (не складывается с другими собаками)
-                    </div>
-                  </button>
-                </div>
-
-                {draft.dog_sense_mode === 'buff' && dogState.same_location_allies.length > 0 && (
-                  <div className="flex flex-wrap gap-2 pt-1">
-                    {dogState.same_location_allies.map((ally) => (
-                      <button
-                        key={ally.id}
-                        type="button"
-                        onClick={() =>
-                          setDraft((d) => ({ ...d, dog_sense_target_id: ally.id }))
-                        }
-                        className={`btn py-1.5 px-3 text-xs min-h-[36px] ${
-                          draft.dog_sense_target_id === ally.id
-                            ? 'bg-signal/25 border border-signal text-emerald-100'
-                            : 'bg-panel border border-edge text-mist'
-                        }`}
-                      >
-                        {ally.name} (+10)
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <label className="block space-y-1.5 text-sm">
-                <span className="text-slate-200 font-medium">Действие животного</span>
-                <textarea
-                  rows={3}
-                  maxLength={250}
-                  value={draft.action_text}
-                  onChange={(e) => setDraft((d) => ({ ...d, action_text: e.target.value }))}
-                  placeholder="Обнюхиваю подъезд, настороженно лаю при запахе гари..."
-                  className="w-full"
-                />
-              </label>
-
-              {dogState.my_submission.is_ready ? (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleSubmitTurn(false)}
-                  className="btn-secondary w-full"
-                >
-                  <X className="h-4 w-4" />
-                  Отменить готовность
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleSubmitTurn(true)}
-                  className="btn-primary w-full text-base"
-                >
-                  <Send className="h-4 w-4" />
-                  Подтвердить ход
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* PLANNING — HUMAN MODE */}
-        {state.phase === 'PLANNING' && humanState && humanState.me.status === 'active' && (
+        {/* PLANNING — ACTIVE PLAYER */}
+        {state.phase === 'PLANNING' && state.me.status === 'active' && (
           <div className="space-y-4">
             {/* Squad selector */}
             <div className="card p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-sm font-semibold text-slate-100 flex items-center gap-1.5">
                   <Users className="h-4 w-4 text-amberlamp" />
-                  Отряд
+                  Отряд (+3 за помощника)
                 </span>
                 {!mySquad && (
                   <button
@@ -807,10 +783,10 @@ export function PlayPage() {
               {showSquadCreate && !mySquad && (
                 <div className="flex gap-2">
                   <input
-                    maxLength={120}
+                    maxLength={200}
                     value={newSquadGoal}
                     onChange={(e) => setNewSquadGoal(e.target.value)}
-                    placeholder="Цель отряда (до 120 симв.)"
+                    placeholder="Цель отряда (до 200 симв.)"
                     className="flex-1 text-sm"
                   />
                   <button
@@ -863,53 +839,167 @@ export function PlayPage() {
 
                 {state.squads.map((sq) => {
                   const isMine = mySquad?.id === sq.id;
-                  const isCreator = sq.creator_player_id === humanState.me.id;
+                  const isCreator = sq.creator_player_id === state.me.id;
+                  const members = state.readiness.filter((r) => r.squad_id === sq.id);
+                  const isEditingThis = editingSquadId === sq.id;
+
                   return (
                     <div
                       key={sq.id}
-                      className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 ${
+                      className={`rounded-xl border px-3 py-2.5 space-y-2 ${
                         isMine
                           ? 'border-amberlamp bg-amberlamp/15 text-amber-100'
                           : 'border-edge bg-panel text-slate-200'
                       }`}
                     >
-                      <button
-                        type="button"
-                        disabled={busy || isMine}
-                        onClick={async () => {
-                          setBusy(true);
-                          try {
-                            const res = await joinSquad(roomCode, token, sq.id);
-                            setState(res.state);
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                        className="flex-1 text-left text-sm"
-                      >
-                        <div className="font-medium">{sq.goal_text}</div>
-                        <div className="text-[11px] opacity-75">
-                          {isMine ? 'Вы в этом отряде' : 'Нажмите, чтобы присоединиться'}
+                      <div className="flex items-start justify-between gap-2">
+                        {isEditingThis ? (
+                          <div className="flex-1 flex gap-1.5">
+                            <input
+                              maxLength={200}
+                              value={editSquadGoal}
+                              onChange={(e) => setEditSquadGoal(e.target.value)}
+                              className="flex-1 py-1.5 px-2.5 text-xs"
+                              placeholder="Новая цель отряда (до 200 симв.)"
+                            />
+                            <button
+                              type="button"
+                              disabled={busy || !editSquadGoal.trim()}
+                              onClick={async () => {
+                                setBusy(true);
+                                setError(null);
+                                try {
+                                  const res = await editSquad(
+                                    roomCode,
+                                    sq.id,
+                                    token,
+                                    editSquadGoal.trim(),
+                                  );
+                                  setState(res.state);
+                                  setEditingSquadId(null);
+                                } catch (err) {
+                                  setError(
+                                    err instanceof Error ? err.message : 'Ошибка редактирования',
+                                  );
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                              className="btn-primary py-1 px-2.5 text-xs min-h-[32px]"
+                            >
+                              Ок
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingSquadId(null)}
+                              className="btn-secondary py-1 px-2 text-xs min-h-[32px]"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busy || isMine}
+                            onClick={async () => {
+                              setBusy(true);
+                              try {
+                                const res = await joinSquad(roomCode, token, sq.id);
+                                setState(res.state);
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                            className="flex-1 text-left text-sm"
+                          >
+                            <div className="font-medium">{sq.goal_text}</div>
+                            <div className="text-[11px] opacity-75">
+                              {isMine ? 'Вы в этом отряде' : 'Нажмите, чтобы присоединиться'}
+                            </div>
+                          </button>
+                        )}
+
+                        {isCreator && !isEditingThis && (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                setEditingSquadId(sq.id);
+                                setEditSquadGoal(sq.goal_text);
+                              }}
+                              className="p-1.5 text-amber-200 hover:bg-amberlamp/20 rounded-lg"
+                              title="Изменить цель отряда"
+                            >
+                              <Edit3 className="h-4 w-4" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  const res = await deleteSquad(roomCode, sq.id, token);
+                                  setState(res.state);
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                              className="p-1.5 text-rose-300 hover:bg-crimson/20 rounded-lg"
+                              title="Распустить отряд"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {members.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1 border-t border-edge/60">
+                          {members.map((m) => {
+                            const mp = playersMap.get(m.player_id);
+                            const canKick = isCreator && m.player_id !== state.me.id;
+                            return (
+                              <span
+                                key={m.player_id}
+                                className="inline-flex items-center gap-1 rounded-full border border-edge bg-void/80 px-2 py-0.5 text-[11px] text-slate-200"
+                              >
+                                <span>{mp?.name || m.player_id}</span>
+                                {canKick && (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={async () => {
+                                      setBusy(true);
+                                      setError(null);
+                                      try {
+                                        const res = await kickFromSquad(
+                                          roomCode,
+                                          sq.id,
+                                          token,
+                                          m.player_id,
+                                        );
+                                        setState(res.state);
+                                      } catch (err) {
+                                        setError(
+                                          err instanceof Error
+                                            ? err.message
+                                            : 'Ошибка исключения',
+                                        );
+                                      } finally {
+                                        setBusy(false);
+                                      }
+                                    }}
+                                    className="text-rose-300 hover:text-rose-100 font-bold leading-none ml-0.5"
+                                    title="Исключить из отряда"
+                                  >
+                                    ×
+                                  </button>
+                                )}
+                              </span>
+                            );
+                          })}
                         </div>
-                      </button>
-                      {isCreator && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={async () => {
-                            setBusy(true);
-                            try {
-                              const res = await deleteSquad(roomCode, sq.id, token);
-                              setState(res.state);
-                            } finally {
-                              setBusy(false);
-                            }
-                          }}
-                          className="p-2 text-rose-300 hover:bg-crimson/20 rounded-lg"
-                          title="Распустить отряд"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
                       )}
                     </div>
                   );
@@ -919,44 +1009,25 @@ export function PlayPage() {
 
             {/* Action & collapsible secret_intent */}
             <div className="card p-4 space-y-4">
-              {mySquad && (
-                <div className="space-y-2">
-                  <div className="text-xs text-mist">Роль в отряде</div>
-                  <div className="grid grid-cols-2 gap-2">
-                    {ROLE_TAGS.map((tag) => (
-                      <button
-                        key={tag}
-                        type="button"
-                        onClick={() => setDraft((d) => ({ ...d, role_tag: tag }))}
-                        className={`rounded-xl border px-3 py-2 text-sm font-medium transition ${
-                          draft.role_tag === tag
-                            ? 'border-amberlamp bg-amberlamp/20 text-amber-100'
-                            : 'border-edge bg-panel text-mist'
-                        }`}
-                      >
-                        {tag}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
               <label className="block space-y-1.5 text-sm">
                 <span className="text-slate-200 font-medium">
-                  {mySquad ? 'Уточнение (необязательно)' : 'Ваше действие (обязательно)'}
+                  {mySquad ? 'Уточнение роли (необязательно)' : 'Ваше действие (обязательно)'}
                 </span>
                 <textarea
                   rows={3}
-                  maxLength={mySquad ? 200 : 250}
+                  maxLength={mySquad ? 300 : 400}
                   value={draft.action_text}
                   onChange={(e) => setDraft((d) => ({ ...d, action_text: e.target.value }))}
                   placeholder={
                     mySquad
-                      ? 'Прикрою фонарём и проверю багажник...'
+                      ? 'Уточни свою роль или оставь пустым, чтобы просто помогать отряду'
                       : 'Описываю, что делаю на этом ходу...'
                   }
                   className="w-full"
                 />
+                <div className="text-right text-[11px] font-mono text-mist">
+                  {draft.action_text.length}/{mySquad ? 300 : 400}
+                </div>
               </label>
 
               {/* Collapsible secret_intent */}
@@ -969,7 +1040,9 @@ export function PlayPage() {
                   <span className="flex items-center gap-2 font-medium">
                     <Lock className="h-4 w-4" />
                     Секретное действие
-                    <span className="text-[11px] font-mono text-rose-300">(−10)</span>
+                    <span className="text-[11px] font-mono text-rose-300">
+                      ({mySquad ? '−3 отряду' : '−10 соло'})
+                    </span>
                   </span>
                   {secretOpen ? (
                     <ChevronUp className="h-4 w-4" />
@@ -980,27 +1053,33 @@ export function PlayPage() {
                 {secretOpen && (
                   <div className="px-3.5 pb-3.5 space-y-1.5">
                     <p className="text-[11px] text-mist">
-                      Видно только вам и Арбитру. Даёт <strong className="text-rose-300">−10</strong> к
-                      основному броску d100.
+                      Видно только вам и Арбитру. Даёт{' '}
+                      <strong className="text-rose-300">
+                        {mySquad ? '−3 к общему броску отряда' : '−10 к вашему броску'}
+                      </strong>
+                      .
                     </p>
                     <textarea
                       rows={2}
-                      maxLength={200}
+                      maxLength={300}
                       value={draft.secret_intent}
                       onChange={(e) => setDraft((d) => ({ ...d, secret_intent: e.target.value }))}
                       placeholder="Тайное намерение..."
                       className="w-full text-sm border-amberlamp/40"
                     />
+                    <div className="text-right text-[11px] font-mono text-mist">
+                      {draft.secret_intent.length}/300
+                    </div>
                   </div>
                 )}
               </div>
 
-              {humanState.my_submission.is_ready ? (
+              {state.my_submission.is_ready ? (
                 <button
                   type="button"
                   disabled={busy}
                   onClick={() => void handleSubmitTurn(false)}
-                  className="btn-secondary w-full"
+                  className={`w-full ${countdownRemaining > 0 ? 'btn-danger' : 'btn-secondary'}`}
                 >
                   <X className="h-4 w-4" />
                   Отменить готовность
@@ -1020,15 +1099,15 @@ export function PlayPage() {
           </div>
         )}
 
-        {/* PLANNING — dead/incapacitated human */}
-        {state.phase === 'PLANNING' && humanState && humanState.me.status !== 'active' && (
+        {/* PLANNING — DEAD OR INCAPACITATED */}
+        {state.phase === 'PLANNING' && state.me.status !== 'active' && (
           <div className="card p-6 text-center space-y-2">
             <div className="text-lg font-bold text-rose-200">
-              {humanState.me.status === 'dead' ? 'Персонаж погиб' : 'Вы без сознания'}
+              {state.me.status === 'dead' ? 'Персонаж погиб' : 'Вы без сознания'}
             </div>
             <p className="text-sm text-mist">
-              {humanState.me.status === 'dead'
-                ? 'На следующем ходу вы вернётесь к группе в роли собаки с «Чутьём».'
+              {state.me.status === 'dead'
+                ? 'Смерть окончательна — вы можете наблюдать за общей сводкой каждого хода на этом экране и на ТВ.'
                 : 'Нужна помощь союзников или время на восстановление.'}
             </p>
           </div>
@@ -1042,19 +1121,17 @@ export function PlayPage() {
               <div>
                 <div className="font-semibold text-slate-50">Генерация хода…</div>
                 <div className="text-xs text-mist">
-                  {isDog
-                    ? 'Собака не кидает кубик — ждём итога.'
-                    : 'Проверяем броски и последствия.'}
+                  Ниже ваши личные броски с полной расшифровкой модификаторов.
                 </div>
               </div>
             </div>
 
-            {humanState && (livePublicRoll || humanState.my_public_roll) && (
-              <DiceCard roll={(livePublicRoll || humanState.my_public_roll)!} />
+            {(livePublicRoll || state.my_public_roll) && (
+              <DiceCard roll={(livePublicRoll || state.my_public_roll)!} />
             )}
 
-            {humanState && (liveSecretRoll || humanState.my_secret_roll) && (
-              <DiceCard roll={(liveSecretRoll || humanState.my_secret_roll)!} privateBadge />
+            {(liveSecretRoll || state.my_secret_roll) && (
+              <DiceCard roll={(liveSecretRoll || state.my_secret_roll)!} privateBadge />
             )}
           </div>
         )}
@@ -1062,30 +1139,49 @@ export function PlayPage() {
         {/* REVIEW */}
         {state.phase === 'REVIEW' && (
           <div className="space-y-4">
-            {isDog && dogState?.my_dog_hint && (
-              <div className="rounded-2xl border border-amberlamp/50 bg-amberlamp/15 p-4 space-y-1">
-                <div className="text-xs font-semibold uppercase tracking-wider text-amberlamp flex items-center gap-1.5">
-                  <Sparkles className="h-3.5 w-3.5" />
-                  Твоё чутьё (видно только тебе)
-                </div>
-                <p className="text-sm text-amber-50 leading-relaxed">{dogState.my_dog_hint}</p>
+            {state.me.status === 'dead' && (
+              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-center text-sm text-rose-200 font-medium">
+                Персонаж погиб · режим наблюдателя
               </div>
             )}
 
-            {(humanState?.my_private_note || dogState?.my_private_note) && (
+            {/* Muted block: own submitted action & secret_intent */}
+            {hasSubmittedText && (
+              <div className="rounded-xl border border-edge bg-surface/60 p-3.5 space-y-1.5 text-xs text-mist">
+                <div className="font-semibold uppercase tracking-wider text-slate-400">
+                  Твоя заявка в этом ходу
+                </div>
+                {state.my_submission.action_text.trim() && (
+                  <p className="text-slate-300 leading-relaxed">
+                    {state.my_submission.action_text}
+                  </p>
+                )}
+                {state.my_submission.secret_intent.trim() && (
+                  <p className="text-amber-200/80 flex items-start gap-1.5">
+                    <Lock className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                    <span>{state.my_submission.secret_intent}</span>
+                  </p>
+                )}
+              </div>
+            )}
+
+            {state.my_private_note && (
               <div className="rounded-2xl border border-amberlamp/40 bg-amberlamp/10 p-4 space-y-1">
                 <div className="text-xs font-semibold uppercase tracking-wider text-amberlamp flex items-center gap-1.5">
                   <Lock className="h-3.5 w-3.5" />
                   Личная заметка
                 </div>
-                <p className="text-sm text-slate-100 leading-relaxed">
-                  {humanState?.my_private_note || dogState?.my_private_note}
-                </p>
+                <p className="text-sm text-slate-100 leading-relaxed">{state.my_private_note}</p>
               </div>
             )}
 
-            {humanState?.my_secret_roll && (
-              <DiceCard roll={humanState.my_secret_roll} privateBadge compact />
+            {/* Structured delta card incl. items_overflowed warning */}
+            {state.my_turn_delta && <TurnDeltaCard delta={state.my_turn_delta} />}
+
+            {/* Full personal rolls (nat + modifiers breakdown) */}
+            {state.my_public_roll && <DiceCard roll={state.my_public_roll} />}
+            {state.my_secret_roll && (
+              <DiceCard roll={state.my_secret_roll} privateBadge />
             )}
 
             {state.last_narrative && (
@@ -1118,55 +1214,53 @@ export function PlayPage() {
           </div>
         )}
 
-        {/* Character Card (human) */}
-        {humanState && (
-          <div className="card p-4 space-y-3">
-            <div className="flex items-center justify-between text-sm">
-              <span className="font-semibold text-slate-100">{humanState.me.name}</span>
-              <div className="flex items-center gap-3 font-mono text-xs">
-                <span className="flex items-center gap-1 text-emerald-300">
-                  <Heart className="h-3.5 w-3.5" />
-                  {humanState.me.hp}
-                </span>
-                <span className="flex items-center gap-1 text-amber-200">
-                  <Shield className="h-3.5 w-3.5" />
-                  Стресс {humanState.me.stress}
-                </span>
-              </div>
-            </div>
-
-            {humanState.me.injuries.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {humanState.me.injuries.map((inj) => (
-                  <span
-                    key={inj.id}
-                    className="badge border-crimson/50 bg-crimson/15 text-rose-200"
-                  >
-                    {inj.name} ({inj.hours_remaining}ч)
-                  </span>
-                ))}
-              </div>
-            )}
-
-            <div className="grid grid-cols-3 gap-1.5 text-xs">
-              {SKILL_KEYS.map((sk) => (
-                <div key={sk} className="panel px-2 py-1.5 flex items-center justify-between">
-                  <span className="text-mist truncate">{SKILL_LABELS[sk]}</span>
-                  <span className="font-mono font-semibold text-amber-200">
-                    {humanState.me.skills[sk]}
-                  </span>
-                </div>
-              ))}
-            </div>
-
-            <div className="text-xs text-mist">
-              <span className="text-slate-300 font-medium">
-                На руках ({humanState.me.carried.length}/6):{' '}
+        {/* Character Card */}
+        <div className="card p-4 space-y-3">
+          <div className="flex items-center justify-between text-sm">
+            <span className="font-semibold text-slate-100">{state.me.name}</span>
+            <div className="flex items-center gap-3 font-mono text-xs">
+              <span className="flex items-center gap-1 text-emerald-300">
+                <Heart className="h-3.5 w-3.5" />
+                {state.me.hp}
               </span>
-              {humanState.me.carried.length > 0 ? humanState.me.carried.join(', ') : 'пусто'}
+              <span className="flex items-center gap-1 text-amber-200">
+                <Shield className="h-3.5 w-3.5" />
+                Стресс {state.me.stress}
+              </span>
             </div>
           </div>
-        )}
+
+          {state.me.injuries.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {state.me.injuries.map((inj) => (
+                <span
+                  key={inj.id}
+                  className="badge border-crimson/50 bg-crimson/15 text-rose-200"
+                >
+                  {inj.name} ({inj.hours_remaining}ч)
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="grid grid-cols-3 gap-1.5 text-xs">
+            {SKILL_KEYS.map((sk) => (
+              <div key={sk} className="panel px-2 py-1.5 flex items-center justify-between">
+                <span className="text-mist truncate">{SKILL_LABELS[sk]}</span>
+                <span className="font-mono font-semibold text-amber-200">
+                  {state.me.skills[sk]}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          <div className="text-xs text-mist">
+            <span className="text-slate-300 font-medium">
+              На руках ({state.me.carried.length}/6):{' '}
+            </span>
+            {state.me.carried.length > 0 ? state.me.carried.join(', ') : 'пусто'}
+          </div>
+        </div>
       </main>
     </div>
   );

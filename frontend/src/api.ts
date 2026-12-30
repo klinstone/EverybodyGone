@@ -1,12 +1,10 @@
 import type {
   AdminStateView,
-  Difficulty,
   EpilogueSecretsResponse,
   Gender,
   HostStateView,
   PlayerSkills,
-  PlayStateView,
-  Season,
+  PlayerStateView,
   Squad,
 } from './types';
 
@@ -38,10 +36,8 @@ export async function getPublicConfig(): Promise<{ public_base_url: string }> {
 }
 
 export async function createRoom(params: {
-  start_hour: number;
-  season: Season;
+  start_datetime: string | null;
   region: string;
-  difficulty: Difficulty;
   max_turns: number;
   pvp_enabled: boolean;
 }): Promise<{ room_code: string; state: HostStateView }> {
@@ -66,14 +62,13 @@ export async function joinRoom(
   payload: {
     name: string;
     age: number | null;
-    gender: Gender | null;
-    traits: string[];
+    gender: Gender;
     personal_goal: string | null;
     skills: PlayerSkills;
     carried: string[];
     existing_token?: string | null;
   },
-): Promise<{ player_id: string; player_token: string; state: PlayStateView }> {
+): Promise<{ player_id: string; player_token: string; state: PlayerStateView }> {
   return requestJson(`/api/rooms/${encodeURIComponent(code)}/join`, {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -86,15 +81,12 @@ export async function updateProfile(
     token: string;
     name?: string;
     age?: number | null;
-    gender?: Gender | null;
-    traits?: string[];
+    gender?: Gender;
     personal_goal?: string | null;
     skills?: PlayerSkills;
     carried?: string[];
-    dog_name?: string;
-    dog_description?: string;
   },
-): Promise<{ player_id: string; state: PlayStateView }> {
+): Promise<{ player_id: string; state: PlayerStateView }> {
   return requestJson(`/api/rooms/${encodeURIComponent(code)}/profile`, {
     method: 'PUT',
     body: JSON.stringify(payload),
@@ -105,18 +97,45 @@ export async function createSquad(
   code: string,
   token: string,
   goal_text: string,
-): Promise<{ squad: Squad; state: PlayStateView }> {
+): Promise<{ squad: Squad; state: PlayerStateView }> {
   return requestJson(`/api/rooms/${encodeURIComponent(code)}/squads`, {
     method: 'POST',
     body: JSON.stringify({ token, goal_text }),
   });
 }
 
+export async function editSquad(
+  code: string,
+  squadId: string,
+  token: string,
+  goal_text: string,
+): Promise<{ squad: Squad; state: PlayerStateView }> {
+  return requestJson(`/api/rooms/${encodeURIComponent(code)}/squads/${encodeURIComponent(squadId)}`, {
+    method: 'PUT',
+    body: JSON.stringify({ token, goal_text }),
+  });
+}
+
+export async function kickFromSquad(
+  code: string,
+  squadId: string,
+  token: string,
+  player_id: string,
+): Promise<{ state: PlayerStateView }> {
+  return requestJson(
+    `/api/rooms/${encodeURIComponent(code)}/squads/${encodeURIComponent(squadId)}/kick`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ token, player_id }),
+    },
+  );
+}
+
 export async function joinSquad(
   code: string,
   token: string,
   squad_id: string | null,
-): Promise<{ state: PlayStateView }> {
+): Promise<{ state: PlayerStateView }> {
   return requestJson(`/api/rooms/${encodeURIComponent(code)}/squads/join`, {
     method: 'POST',
     body: JSON.stringify({ token, squad_id }),
@@ -127,7 +146,7 @@ export async function deleteSquad(
   code: string,
   squadId: string,
   token: string,
-): Promise<{ state: PlayStateView }> {
+): Promise<{ state: PlayerStateView }> {
   const q = new URLSearchParams({ token });
   return requestJson(
     `/api/rooms/${encodeURIComponent(code)}/squads/${encodeURIComponent(squadId)}?${q.toString()}`,
@@ -140,14 +159,11 @@ export async function submitTurn(
   payload: {
     token: string;
     squad_id?: string | null;
-    role_tag?: string | null;
     action_text?: string;
     secret_intent?: string;
-    dog_sense_mode?: 'hint' | 'buff' | null;
-    dog_sense_target_id?: string | null;
     is_ready: boolean;
   },
-): Promise<{ auto_resolve_triggered: boolean; state: PlayStateView }> {
+): Promise<{ countdown_started: boolean; state: PlayerStateView }> {
   return requestJson(`/api/rooms/${encodeURIComponent(code)}/submit`, {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -161,6 +177,7 @@ export async function hostAction(
       | 'start_game'
       | 'next_turn'
       | 'force_resolve'
+      | 'retry_resolve'
       | 'rollback_turn'
       | 'toggle_afk'
       | 'trigger_epilogue'

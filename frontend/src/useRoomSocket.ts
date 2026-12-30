@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getRoomState } from './api';
-import type { RollsReadyEvent } from './types';
+import type { CountdownStartedEvent, RollsReadyEvent } from './types';
 
 interface Options<T> {
   roomCode: string | null;
@@ -8,6 +8,8 @@ interface Options<T> {
   token?: string | null;
   onState: (data: T) => void;
   onRollsReady?: (rolls: RollsReadyEvent) => void;
+  onCountdownStarted?: (ev: CountdownStartedEvent) => void;
+  onCountdownCancelled?: () => void;
   onError?: (message: string) => void;
 }
 
@@ -17,14 +19,20 @@ export function useRoomSocket<T>({
   token,
   onState,
   onRollsReady,
+  onCountdownStarted,
+  onCountdownCancelled,
   onError,
 }: Options<T>) {
   const [connected, setConnected] = useState(false);
   const onStateRef = useRef(onState);
   const onRollsRef = useRef(onRollsReady);
+  const onCountdownStartRef = useRef(onCountdownStarted);
+  const onCountdownCancelRef = useRef(onCountdownCancelled);
   const onErrorRef = useRef(onError);
   onStateRef.current = onState;
   onRollsRef.current = onRollsReady;
+  onCountdownStartRef.current = onCountdownStarted;
+  onCountdownCancelRef.current = onCountdownCancelled;
   onErrorRef.current = onError;
 
   const refreshState = useCallback(async () => {
@@ -74,6 +82,10 @@ export function useRoomSocket<T>({
             onStateRef.current(msg.data as T);
           } else if (msg?.type === 'rolls_ready') {
             onRollsRef.current?.(msg.data as RollsReadyEvent);
+          } else if (msg?.type === 'countdown_started') {
+            onCountdownStartRef.current?.(msg.data as CountdownStartedEvent);
+          } else if (msg?.type === 'countdown_cancelled') {
+            onCountdownCancelRef.current?.();
           } else if (msg?.type === 'error') {
             onErrorRef.current?.(msg.data?.message || 'Ошибка сервера');
           }
@@ -88,7 +100,6 @@ export function useRoomSocket<T>({
           window.clearInterval(pingTimer);
           pingTimer = null;
         }
-        // Stop retrying if unauthorized or room missing
         if (cancelled || ev.code === 4401 || ev.code === 4404) {
           if (ev.code === 4401) {
             onErrorRef.current?.('Сессия игрока недействительна. Войдите заново.');

@@ -7,10 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 Season = Literal["winter", "spring", "summer", "autumn"]
 TimeOfDay = Literal["morning", "day", "evening", "night"]
-Difficulty = Literal["easy", "realistic", "hardcore"]
 GamePhase = Literal["LOBBY", "PLANNING", "RESOLVING", "REVIEW", "EPILOGUE"]
 Gender = Literal["M", "F"]
-EntityType = Literal["human", "dog"]
 PlayerStatus = Literal["active", "incapacitated", "dead"]
 SkillName = Literal[
     "driving",
@@ -45,7 +43,7 @@ class StrictModel(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Game State models (SPEC.md §4)
+# Game State models
 # ---------------------------------------------------------------------------
 
 
@@ -99,7 +97,6 @@ class Player(StrictModel):
     id: str
     token: str
     is_bot: bool = False
-    entity_type: EntityType = "human"
     name: str
     age: int | None = None
     gender: Gender | None = None
@@ -110,13 +107,8 @@ class Player(StrictModel):
     stress: int = 35
     injuries: list[Injury] = Field(default_factory=list)
     skills: PlayerSkills = Field(default_factory=PlayerSkills)
-    traits: list[str] = Field(default_factory=list)
     personal_goal: str | None = None
     carried: list[str] = Field(default_factory=list)
-    # Dog mode fields:
-    dog_name: str | None = None
-    dog_description: str | None = None
-    former_human_name: str | None = None
 
 
 class Infrastructure(StrictModel):
@@ -149,25 +141,20 @@ class Squad(StrictModel):
 class PlayerSubmission(StrictModel):
     player_id: str
     squad_id: str | None = None
-    role_tag: str | None = None
     action_text: str = ""
     secret_intent: str = ""
-    dog_sense_mode: Literal["hint", "buff"] | None = None
-    dog_sense_target_id: str | None = None
     is_ready: bool = False
 
 
 # ---------------------------------------------------------------------------
-# Dice, Decay, Event models
+# Dice, Decay, Event, Delta models
 # ---------------------------------------------------------------------------
 
 
 class RollModifiers(StrictModel):
-    mode: int = 0
     help: int = 0
     state: int = 0
     secret: int = 0
-    dog: int = 0
 
 
 class RollResult(StrictModel):
@@ -204,6 +191,21 @@ class DecayResult(StrictModel):
     season_changed: bool = False
 
 
+class PlayerTurnDelta(StrictModel):
+    hp_delta: int = 0
+    hp_after: int = 100
+    stress_delta: int = 0
+    stress_after: int = 35
+    items_added: list[str] = Field(default_factory=list)
+    items_removed: list[str] = Field(default_factory=list)
+    items_dropped: list[str] = Field(default_factory=list)
+    items_overflowed: list[str] = Field(default_factory=list)
+    injuries_added: list[str] = Field(default_factory=list)
+    injuries_healed: list[str] = Field(default_factory=list)
+    skills_upgraded: list[str] = Field(default_factory=list)
+    moved_to_name: str | None = None
+
+
 # ---------------------------------------------------------------------------
 # LLM Output models (strict: true compatible — zero free-form dicts)
 # ---------------------------------------------------------------------------
@@ -216,6 +218,7 @@ class PlayerOp(StrictModel):
     stress_delta: int = 0
     add_carried: list[str] = Field(default_factory=list)
     remove_carried: list[str] = Field(default_factory=list)
+    drop_carried: list[str] = Field(default_factory=list)
     add_injury_name: str | None = None
     add_injury_severity: InjurySeverity | None = None
     add_injury_hours: int | None = None
@@ -238,6 +241,7 @@ class LocationOp(StrictModel):
     meds_delta: int = 0
     add_stash: list[str] = Field(default_factory=list)
     remove_stash: list[str] = Field(default_factory=list)
+    clear_features: bool = False
     add_features: list[str] = Field(default_factory=list)
     notes: str | None = None
 
@@ -319,6 +323,7 @@ class PatchReport(StrictModel):
     newly_dead_player_ids: list[str] = Field(default_factory=list)
     public_facts: list[FactItem] = Field(default_factory=list)
     private_facts: list[FactItem] = Field(default_factory=list)
+    player_deltas: dict[str, PlayerTurnDelta] = Field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -332,20 +337,20 @@ class GameState(StrictModel):
     max_turns: int = 15
     turn_version: int = 0
     phase: GamePhase = "LOBBY"
-    difficulty: Difficulty = "realistic"
     pvp_enabled: bool = True
     prologue_text: str = ""
 
-    # Time & environment
-    start_hour: int = 17
+    # Concrete calendar time & environment
+    start_datetime: str = "2026-12-15T20:00"
+    current_datetime: str = "2026-12-15T20:00"
     elapsed_hours: int = 4
     current_step_hours: int = 4
-    display_date: str = "День 1, 17:00"
+    display_date: str = "15 декабря 2026, 20:00"
     time_of_day: TimeOfDay = "evening"
-    season: Season = "summer"
+    season: Season = "winter"
     region: str = "Томская область"
     weather: str = "Пасмурно, без осадков"
-    temperature_c: int = 18
+    temperature_c: int = -15
     freezing_without_heat_hours: int = 0
 
     infrastructure: Infrastructure = Field(default_factory=Infrastructure)
@@ -355,14 +360,16 @@ class GameState(StrictModel):
     players: list[Player] = Field(default_factory=list)
     active_threats: list[ActiveThreat] = Field(default_factory=list)
 
-    # Current turn data (cleared on REVIEW -> PLANNING)
+    # Current turn data
     squads: list[Squad] = Field(default_factory=list)
     submissions: list[PlayerSubmission] = Field(default_factory=list)
+    pending_rolls: TurnRolls | None = None
     last_public_rolls: list[RollResult] = Field(default_factory=list)
     last_secret_rolls: dict[str, RollResult] = Field(default_factory=dict)
     last_narrative: NarratorOutput | None = None
+    previous_summary: str = ""
     last_player_notes: dict[str, str] = Field(default_factory=dict)
-    last_dog_hints: dict[str, str] = Field(default_factory=dict)
+    last_player_deltas: dict[str, PlayerTurnDelta] = Field(default_factory=dict)
 
     # Memory
     canon_facts: list[str] = Field(default_factory=list)
@@ -370,6 +377,7 @@ class GameState(StrictModel):
     chronicle_archive: list[str] = Field(default_factory=list)
     secret_log: list[str] = Field(default_factory=list)
     last_event_id: str | None = None
+    last_complication_ids: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

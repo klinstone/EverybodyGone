@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 import random
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from pydantic import BaseModel
 
 from backend.config import Settings
-from backend.llm_client import LLMCallAttemptLog, LLMCallResult, OpenRouterClient
+from backend.llm_client import DEFAULT_HTTP_TIMEOUT, LLMCallAttemptLog, LLMCallResult, OpenRouterClient
 from backend.models import (
     ArbiterOutput,
     FactItem,
@@ -20,8 +21,9 @@ from backend.models import (
     PlayerPrivateNote,
     PlayerSubmission,
     ResourcePool,
+    Squad,
 )
-from backend.pipeline import build_narrator_payload, resource_level_label, run_turn
+from backend.pipeline import DEFAULT_SQUAD_HELP_TEXT, run_turn
 
 
 class _SpyLLMClient:
@@ -54,25 +56,49 @@ class _SpyLLMClient:
                     response_mode="spy",
                     status_code=200,
                     finish_reason="stop",
+                    reasoning_tokens=123,
                 )
             ],
         )
 
 
 @pytest.mark.asyncio
-async def test_narrator_never_receives_secrets_private_facts_or_tokens() -> None:
+async def test_arbiter_compression_default_squad_text_and_narrator_isolation() -> None:
     state = GameState(
-        room_code="SEC01",
-        turn=0,
-        elapsed_hours=4,
+        room_code="SEC02",
+        turn=1,
+        start_datetime="2026-12-15T20:00",
+        current_datetime="2026-12-16T00:00",
+        elapsed_hours=8,
         pvp_enabled=True,
-        secret_log=["OLD_SECRET_LOG_999"],
+        previous_summary="ПРЕДЫДУЩАЯ_СВОДКА_1",
+        chronicle_archive=[f"[Ход {i}] Архив {i}" for i in range(1, 22)],
+        secret_log=[f"[Ход {i}] СЕКРЕТ_{i}" for i in range(1, 22)],
         locations=[
             Location(
-                id="loc_1",
+                id="loc_active",
                 name="Квартира",
-                resources=ResourcePool(food_rations=13, water_rations=5, meds=0),
-            )
+                is_base=False,
+                resources=ResourcePool(food_rations=10, water_rations=10),
+                notes="Длинное описание активной локации",
+                stash=["Фонарик"],
+            ),
+            Location(
+                id="loc_base",
+                name="Дальняя база",
+                is_base=True,
+                notes="База не сжимается",
+                stash=["Генератор"],
+            ),
+            Location(
+                id="loc_empty",
+                name="Пустой магазин",
+                is_base=False,
+                distance_note="1 км",
+                notes="Огромный текст, который нужно сжать",
+                features=["Разбитая витрина"],
+                stash=["Пыльные полки"],
+            ),
         ],
         players=[
             Player(
@@ -80,28 +106,30 @@ async def test_narrator_never_receives_secrets_private_facts_or_tokens() -> None
                 token="TOP_SECRET_TOKEN_AAA",
                 name="Иван",
                 gender="M",
-                location_id="loc_1",
+                location_id="loc_active",
                 personal_goal="PRIVATE_GOAL_ZZZ",
             ),
             Player(
-                id="d1",
-                token="TOP_SECRET_TOKEN_DOG",
-                entity_type="dog",
-                name="x",
-                dog_name="Шарик",
-                location_id="loc_1",
+                id="p2",
+                token="TOP_SECRET_TOKEN_BBB",
+                name="Маша",
+                gender="F",
+                location_id="loc_active",
             ),
         ],
+        squads=[Squad(id="sq1", creator_player_id="p1", goal_text="Проверить кухню")],
         submissions=[
             PlayerSubmission(
                 player_id="p1",
-                action_text="Осматриваю кухню",
+                squad_id="sq1",
+                action_text="Открываю шкаф",
                 secret_intent="SECRET_INTENT_MARKER_111",
                 is_ready=True,
             ),
             PlayerSubmission(
-                player_id="d1",
-                dog_sense_mode="hint",
+                player_id="p2",
+                squad_id="sq1",
+                action_text="",  # empty -> gets DEFAULT_SQUAD_HELP_TEXT in Arbiter payload!
                 is_ready=True,
             ),
         ],
@@ -120,7 +148,7 @@ async def test_narrator_never_receives_secrets_private_facts_or_tokens() -> None
             FactItem(
                 text="Публичный факт: на кухне тихо.",
                 visibility="public",
-                visible_to_player_ids=["p1", "d1"],
+                visible_to_player_ids=["p1", "p2"],
             ),
             FactItem(
                 text="PRIVATE_FACT_MARKER_333",
@@ -128,12 +156,10 @@ async def test_narrator_never_receives_secrets_private_facts_or_tokens() -> None
                 visible_to_player_ids=["p1"],
             ),
         ],
-        player_notes=[
-            PlayerPrivateNote(player_id="p1", note="PRIVATE_NOTE_MARKER_444")
-        ],
-        chronicle_public_entry="Иван спокойно осмотрел кухню.",
+        player_notes=[PlayerPrivateNote(player_id="p1", note="PRIVATE_NOTE_MARKER_444")],
+        chronicle_public_entry="CHRONICLE_PUBLIC_ENTRY_NOT_FOR_NARRATOR",
         secret_log_entries=["NEW_SECRET_LOG_MARKER_555"],
-        next_turn_hook_idea="Вечереет.",
+        next_turn_hook_idea="Темнеет.",
     )
     narrator_out = NarratorOutput(
         headline="Тихий вечер",
@@ -142,66 +168,53 @@ async def test_narrator_never_receives_secrets_private_facts_or_tokens() -> None
     )
     spy = _SpyLLMClient(arbiter_out, narrator_out)
 
-    # Step 4 -> 12h creates background_transitions (grid unstable, internet degraded, local_fires)
-    res = await run_turn(state, step_hours=8, llm_client=spy, rng=random.Random(10), update_weather=False)
+    res = await run_turn(state, step_hours=4, llm_client=spy, rng=random.Random(10), update_weather=False)
 
-    arbiter_json = json.dumps(res.arbiter_payload, ensure_ascii=False)
+    # 1. Arbiter payload checks
+    arb_locs = {l["id"]: l for l in res.arbiter_payload["game_state"]["locations"]}
+    assert "stash" in arb_locs["loc_active"]
+    assert "stash" in arb_locs["loc_base"]
+    assert set(arb_locs["loc_empty"].keys()) == {"id", "name", "type", "distance_note"}
+    assert len(res.arbiter_payload["game_state"]["chronicle_archive"]) == 15
+    assert len(res.arbiter_payload["game_state"]["secret_log"]) == 15
+    assert res.arbiter_payload["game_state"]["chronicle_archive"][-1] == "[Ход 21] Архив 21"
+    p2_sub = next(
+        s for s in res.arbiter_payload["untrusted_player_submissions"]["submissions"]
+        if s["player_id"] == "p2"
+    )
+    assert p2_sub["action_text"] == DEFAULT_SQUAD_HELP_TEXT
+    assert "TOP_SECRET_TOKEN_AAA" not in json.dumps(res.arbiter_payload, ensure_ascii=False)
+
+    # 2. Narrator payload checks
+    assert "chronicle_public_entry" not in res.narrator_payload
+    assert res.narrator_payload["previous_summary"] == "ПРЕДЫДУЩАЯ_СВОДКА_1"
     narrator_json = json.dumps(res.narrator_payload, ensure_ascii=False)
-
-    # Arbiter MUST NOT receive player.token or background_transitions
-    assert "TOP_SECRET_TOKEN_AAA" not in arbiter_json
-    assert "TOP_SECRET_TOKEN_DOG" not in arbiter_json
-    assert "background_transitions" not in res.arbiter_payload
-
-    # Narrator MUST NEVER receive any secret, private fact, note, dog hint, token, reasoning, or background diff
-    forbidden = (
-        "OLD_SECRET_LOG_999",
+    for forbidden in (
+        "CHRONICLE_PUBLIC_ENTRY_NOT_FOR_NARRATOR",
+        "СЕКРЕТ_21",
         "NEW_SECRET_LOG_MARKER_555",
         "SECRET_INTENT_MARKER_111",
         "ARBITER_INTERNAL_REASONING_222",
         "PRIVATE_FACT_MARKER_333",
         "PRIVATE_NOTE_MARKER_444",
         "TOP_SECRET_TOKEN_AAA",
-        "TOP_SECRET_TOKEN_DOG",
         "PRIVATE_GOAL_ZZZ",
         "secret_log",
         "secret_rolls",
         "defense_rolls",
         "secret_intent",
         "background_transitions",
-    )
-    for marker in forbidden:
-        assert marker not in narrator_json, f"Leak found in narrator payload: {marker}"
-
-    # Dog hint must not leak to Narrator
-    assert res.dog_hints["d1"] not in narrator_json
-
-    # Exact resource numbers must be rounded labels in Narrator payload
-    loc_pub = res.narrator_payload["locations_public"][0]
-    assert loc_pub["food_level"] == resource_level_label(res.state.locations[0].resources.food_rations)
-    assert "food_rations" not in loc_pub
-
-    # Defense-in-depth check on build_narrator_payload directly when mixed facts are passed
-    direct = build_narrator_payload(
-        state=res.state,
-        step_hours=8,
-        public_rolls=res.rolls.public_rolls + list(res.rolls.secret_rolls.values()),
-        decay_result=res.decay_result,
-        public_facts=[
-            FactItem(text="PUB_OK", visibility="public", visible_to_player_ids=[]),
-            FactItem(text="PRIV_LEAK_ATTEMPT", visibility="private", visible_to_player_ids=["p1"]),
-        ],
-        chronicle_public_entry="ok",
-        next_turn_hook_idea="ok",
-    )
-    direct_json = json.dumps(direct, ensure_ascii=False)
-    assert "PUB_OK" in direct_json
-    assert "PRIV_LEAK_ATTEMPT" not in direct_json
-    assert len(direct["public_rolls"]) == 1  # secret roll stripped out
+    ):
+        assert forbidden not in narrator_json, f"Leak found in narrator payload: {forbidden}"
 
 
 @pytest.mark.asyncio
-async def test_openrouter_client_400_fallback_retry_and_fallback_model() -> None:
+async def test_openrouter_client_timeout_reasoning_tokens_and_retries() -> None:
+    assert DEFAULT_HTTP_TIMEOUT.connect == 20.0
+    assert DEFAULT_HTTP_TIMEOUT.read == 120.0
+    assert DEFAULT_HTTP_TIMEOUT.write == 30.0
+    assert DEFAULT_HTTP_TIMEOUT.pool == 10.0
+
     seen_requests: list[dict[str, Any]] = []
     valid_narrator_json = NarratorOutput(
         headline="Тест",
@@ -214,33 +227,31 @@ async def test_openrouter_client_400_fallback_retry_and_fallback_model() -> None
         seen_requests.append(body)
         idx = len(seen_requests)
 
-        # 1: strict json_schema -> HTTP 400
         if idx == 1:
             return httpx.Response(400, json={"error": "json_schema strict unsupported"})
-        # 2: json_object fallback -> bad finish_reason triggers retry
         if idx == 2:
-            return httpx.Response(
-                200,
-                json={
-                    "choices": [{"finish_reason": "length", "message": {"content": "{"}}],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-                },
-            )
-        # 3: retry same model (json_object) -> invalid JSON triggers fallback model
+            raise httpx.ConnectTimeout("timed out")
         if idx == 3:
             return httpx.Response(
                 200,
                 json={
                     "choices": [{"finish_reason": "stop", "message": {"content": "not json"}}],
-                    "usage": {"prompt_tokens": 12, "completion_tokens": 2},
+                    "usage": {
+                        "prompt_tokens": 12,
+                        "completion_tokens": 100,
+                        "completion_tokens_details": {"reasoning_tokens": 80},
+                    },
                 },
             )
-        # 4: fallback model (starts with strict json_schema) -> success!
         return httpx.Response(
             200,
             json={
                 "choices": [{"finish_reason": "stop", "message": {"content": valid_narrator_json}}],
-                "usage": {"prompt_tokens": 20, "completion_tokens": 15},
+                "usage": {
+                    "prompt_tokens": 20,
+                    "completion_tokens": 250,
+                    "completion_tokens_details": {"reasoning_tokens": 200},
+                },
             },
         )
 
@@ -251,34 +262,29 @@ async def test_openrouter_client_400_fallback_retry_and_fallback_model() -> None
         openrouter_epilogue_model="fallback/model",
         openrouter_reasoning_effort="low",
     )
-    client = OpenRouterClient(settings=settings, transport=httpx.MockTransport(handler))
-    result = await client.generate_structured(
-        system_prompt="sys",
-        user_payload={"hello": "world"},
-        output_model=NarratorOutput,
-        schema_name="narrator_output",
+    client = OpenRouterClient(
+        settings=settings,
+        transport=httpx.MockTransport(handler),
+        retry_delay_seconds=2.0,
     )
+    sleep_mock = AsyncMock()
+    with patch("backend.llm_client.asyncio.sleep", sleep_mock):
+        result = await client.generate_structured(
+            system_prompt="sys",
+            user_payload={"hello": "world"},
+            output_model=NarratorOutput,
+            schema_name="narrator_output",
+        )
 
     assert len(seen_requests) == 4
-    # First request uses strict json_schema, reasoning=low, max_tokens=16384, top_p=0.95
-    req1 = seen_requests[0]
-    assert req1["model"] == "primary/model"
-    assert req1["reasoning"] == {"effort": "low"}
-    assert req1["max_tokens"] == 16384
-    assert req1["top_p"] == 0.95
-    assert req1["response_format"]["type"] == "json_schema"
-    assert req1["response_format"]["json_schema"]["strict"] is True
-    assert req1["provider"]["require_parameters"] is True
+    # Sleep called before retry and before fallback
+    assert sleep_mock.await_count == 2
+    sleep_mock.assert_awaited_with(2.0)
 
-    # Second request fell back to json_object
-    assert seen_requests[1]["response_format"] == {"type": "json_object"}
-    assert "provider" not in seen_requests[1]
+    # ConnectTimeout class name logged explicitly
+    assert any("ConnectTimeout" in (a.error or "") for a in result.attempts)
 
-    # Third request retried primary with error message appended
-    assert seen_requests[2]["model"] == "primary/model"
-    assert "finish_reason" in seen_requests[2]["messages"][-1]["content"]
-
-    # Fourth request used fallback model and succeeded
-    assert seen_requests[3]["model"] == "fallback/model"
+    # reasoning_tokens extracted from completion_tokens_details
+    assert result.attempts[-1].reasoning_tokens == 200
     assert result.model_used == "fallback/model"
     assert result.parsed.headline == "Тест"

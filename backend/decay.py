@@ -1,17 +1,34 @@
 from __future__ import annotations
 
 import random
+from datetime import datetime, timedelta
 
 from backend.models import DecayResult, GameState, Season, TimeOfDay
 
-SEASON_ORDER: tuple[Season, ...] = ("winter", "spring", "summer", "autumn")
 SEASON_BASE_TEMP: dict[Season, int] = {
     "winter": -15,
     "spring": 8,
     "summer": 21,
     "autumn": 6,
 }
-HOURS_PER_SEASON = 90 * 24  # 2160 hours (90 game days)
+
+MONTHS_RU: tuple[str, ...] = (
+    "",
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
+)
+
+DIESEL_GEL_TEMP_C = -30
 
 _FOOD_RANK = {
     "fresh": 0,
@@ -48,6 +65,32 @@ _WEATHER_BY_SEASON: dict[Season, tuple[str, ...]] = {
 }
 
 
+def parse_iso_datetime(raw: str) -> datetime:
+    """Parse ISO datetime string (YYYY-MM-DDTHH:MM or with seconds) into naive datetime."""
+    cleaned = raw.strip().replace("Z", "")
+    dt = datetime.fromisoformat(cleaned)
+    return dt.replace(tzinfo=None)
+
+
+def format_iso_datetime(dt: datetime) -> str:
+    return dt.strftime("%Y-%m-%dT%H:%M")
+
+
+def format_display_date(dt: datetime) -> str:
+    """Format datetime in Russian, e.g. '15 декабря 2026, 20:00'."""
+    return f"{dt.day} {MONTHS_RU[dt.month]} {dt.year}, {dt.hour:02d}:{dt.minute:02d}"
+
+
+def season_for_month(month: int) -> Season:
+    if month in (12, 1, 2):
+        return "winter"
+    if month in (3, 4, 5):
+        return "spring"
+    if month in (6, 7, 8):
+        return "summer"
+    return "autumn"
+
+
 def time_of_day_for_hour(hour: int) -> TimeOfDay:
     h = hour % 24
     if 6 <= h <= 11:
@@ -57,30 +100,6 @@ def time_of_day_for_hour(hour: int) -> TimeOfDay:
     if 18 <= h <= 22:
         return "evening"
     return "night"
-
-
-def format_display_date(start_hour: int, elapsed_hours: int) -> tuple[str, int]:
-    """Return (display_date, hour_of_day). Game starts at elapsed_hours=4 -> День 1, start_hour:00."""
-    hours_since_start = max(0, elapsed_hours - 4)
-    total_hours = start_hour + hours_since_start
-    day = (total_hours // 24) + 1
-    hour = total_hours % 24
-    return f"День {day}, {hour:02d}:00", hour
-
-
-def _advance_season_if_needed(
-    state: GameState,
-    prev_elapsed: int,
-    new_elapsed: int,
-) -> bool:
-    prev_idx = prev_elapsed // HOURS_PER_SEASON
-    new_idx = new_elapsed // HOURS_PER_SEASON
-    steps = new_idx - prev_idx
-    if steps <= 0:
-        return False
-    cur = SEASON_ORDER.index(state.season)
-    state.season = SEASON_ORDER[(cur + steps) % len(SEASON_ORDER)]
-    return True
 
 
 def _pick_weather(season: Season, temperature_c: int, rng: random.Random) -> str:
@@ -113,7 +132,6 @@ def _compute_food_status(elapsed_hours: int, temperature_c: int, current: str) -
         else:
             candidate = "canned_only"
 
-    # Spoilage is monotonic: rotten food does not become fresh when frost arrives.
     if _FOOD_RANK[candidate] < _FOOD_RANK.get(current, 0):
         return current
     return candidate
@@ -134,7 +152,8 @@ def _update_city_hazards(state: GameState, elapsed_hours: int) -> list[str]:
             hazards.remove(tag)
             changes.append(f"city_hazards -= {tag}")
 
-    if 7 <= state.start_hour <= 22:
+    start_hour = parse_iso_datetime(state.start_datetime).hour
+    if 7 <= start_hour <= 22:
         ensure_tag("wrecked_traffic")
 
     if 12 <= elapsed_hours < 168:
@@ -162,7 +181,7 @@ def advance_time_and_decay(
     rng: random.Random | None = None,
     update_weather: bool = True,
 ) -> DecayResult:
-    """Advance elapsed_hours, update weather/season, and recompute 6 decay branches."""
+    """Advance current_datetime & elapsed_hours, update weather/season, and recompute 6 decay branches."""
     if step_hours < 0:
         raise ValueError("step_hours must be non-negative")
 
@@ -171,11 +190,13 @@ def advance_time_and_decay(
     new_elapsed = prev_elapsed + step_hours
     state.elapsed_hours = new_elapsed
 
-    display_date, hour = format_display_date(state.start_hour, new_elapsed)
-    state.display_date = display_date
-    state.time_of_day = time_of_day_for_hour(hour)
-
-    season_changed = _advance_season_if_needed(state, prev_elapsed, new_elapsed)
+    prev_season = state.season
+    current_dt = parse_iso_datetime(state.current_datetime) + timedelta(hours=step_hours)
+    state.current_datetime = format_iso_datetime(current_dt)
+    state.display_date = format_display_date(current_dt)
+    state.time_of_day = time_of_day_for_hour(current_dt.hour)
+    state.season = season_for_month(current_dt.month)
+    season_changed = state.season != prev_season
 
     weather_changed = False
     if update_weather:
@@ -248,7 +269,7 @@ def advance_time_and_decay(
         new_elapsed, state.temperature_c, prev_food
     )  # type: ignore[assignment]
 
-    # 6. fuels
+    # 6. fuels (diesel gels only at <= -30°C)
     days = new_elapsed / 24.0
     if days < 120:
         infra.fuel_gasoline = "fresh"
@@ -265,7 +286,7 @@ def advance_time_and_decay(
         diesel_base = "degrading"
     else:
         diesel_base = "dead"
-    if state.temperature_c <= -10 and diesel_base != "dead":
+    if state.temperature_c <= DIESEL_GEL_TEMP_C and diesel_base != "dead":
         infra.fuel_diesel = "gelled"
     else:
         infra.fuel_diesel = diesel_base  # type: ignore[assignment]

@@ -1,9 +1,7 @@
 export type Season = 'winter' | 'spring' | 'summer' | 'autumn';
 export type TimeOfDay = 'morning' | 'day' | 'evening' | 'night';
-export type Difficulty = 'easy' | 'realistic' | 'hardcore';
 export type GamePhase = 'LOBBY' | 'PLANNING' | 'RESOLVING' | 'REVIEW' | 'EPILOGUE';
 export type Gender = 'M' | 'F';
-export type EntityType = 'human' | 'dog';
 export type PlayerStatus = 'active' | 'incapacitated' | 'dead';
 export type ResourceLevel = 'empty' | 'critical' | 'low' | 'enough' | 'abundant';
 export type RollBand =
@@ -41,7 +39,6 @@ export interface Injury {
 export interface PublicPlayer {
   id: string;
   is_bot: boolean;
-  entity_type: EntityType;
   name: string;
   age: number | null;
   gender: Gender | null;
@@ -52,27 +49,9 @@ export interface PublicPlayer {
   stress: number;
   injuries: Injury[];
   skills: PlayerSkills;
-  traits: string[];
   carried: string[];
-  dog_name: string | null;
-  dog_description: string | null;
-  former_human_name: string | null;
   personal_goal?: string | null;
   token?: string;
-}
-
-export interface DogMe {
-  id: string;
-  entity_type: 'dog';
-  is_bot: boolean;
-  is_afk: boolean;
-  status: PlayerStatus;
-  location_id: string;
-  hp: number;
-  dog_name: string | null;
-  dog_description: string | null;
-  former_human_name: string | null;
-  needs_dog_profile: boolean;
 }
 
 export interface PublicLocation {
@@ -129,23 +108,30 @@ export interface Squad {
 export interface ReadinessEntry {
   player_id: string;
   squad_id: string | null;
-  role_tag: string | null;
   is_ready: boolean;
+  action_text: string | null;
 }
 
 export interface RollModifiers {
-  mode: number;
   help: number;
   state: number;
   secret: number;
-  dog: number;
+}
+
+export interface HostPublicRoll {
+  label: string;
+  kind: 'squad' | 'solo' | 'secret' | 'defense';
+  participant_ids: string[];
+  effective_roll: number;
+  roll_band: RollBand;
+  is_crit: boolean;
 }
 
 export interface RollResult {
   roll_id: string;
   kind: 'squad' | 'solo' | 'secret' | 'defense';
   squad_id: string | null;
-  player_id: string | null;
+  player_id: string | NoneOrString;
   participant_ids: string[];
   natural_roll: number;
   modifiers: RollModifiers;
@@ -154,6 +140,23 @@ export interface RollResult {
   roll_band: RollBand;
   is_public: boolean;
   label: string;
+}
+
+type NoneOrString = string | null;
+
+export interface PlayerTurnDelta {
+  hp_delta: number;
+  hp_after: number;
+  stress_delta: number;
+  stress_after: number;
+  items_added: string[];
+  items_removed: string[];
+  items_dropped: string[];
+  items_overflowed: string[];
+  injuries_added: string[];
+  injuries_healed: string[];
+  skills_upgraded: string[];
+  moved_to_name: string | null;
 }
 
 export interface NarratorOutput {
@@ -188,10 +191,11 @@ export interface SharedWorldView {
   max_turns: number;
   turn_version: number;
   phase: GamePhase;
-  difficulty: Difficulty;
   pvp_enabled: boolean;
+  has_pending_rolls: boolean;
   prologue_text: string;
-  start_hour: number;
+  start_datetime: string;
+  current_datetime: string;
   elapsed_hours: number;
   current_step_hours: number;
   display_date: string;
@@ -208,7 +212,7 @@ export interface SharedWorldView {
   active_threats: ActiveThreat[];
   squads: Squad[];
   readiness: ReadinessEntry[];
-  last_public_rolls: RollResult[];
+  last_public_rolls: HostPublicRoll[];
   last_narrative: NarratorOutput | null;
   epilogue: EpilogueOutput | null;
   canon_facts: string[];
@@ -223,11 +227,8 @@ export interface HostStateView extends SharedWorldView {
 export interface PlayerSubmissionView {
   player_id: string;
   squad_id: string | null;
-  role_tag: string | null;
   action_text: string;
   secret_intent: string;
-  dog_sense_mode: 'hint' | 'buff' | null;
-  dog_sense_target_id: string | null;
   is_ready: boolean;
 }
 
@@ -238,32 +239,8 @@ export interface PlayerStateView extends SharedWorldView {
   my_public_roll: RollResult | null;
   my_secret_roll: RollResult | null;
   my_private_note: string | null;
+  my_turn_delta: PlayerTurnDelta | null;
 }
-
-export interface DogSubmissionView {
-  player_id: string;
-  action_text: string;
-  dog_sense_mode: 'hint' | 'buff' | null;
-  dog_sense_target_id: string | null;
-  is_ready: boolean;
-}
-
-export interface DogAlly {
-  id: string;
-  name: string;
-  status: PlayerStatus;
-}
-
-export interface DogStateView extends SharedWorldView {
-  role_view: 'dog';
-  me: DogMe;
-  my_submission: DogSubmissionView;
-  same_location_allies: DogAlly[];
-  my_dog_hint: string | null;
-  my_private_note: string | null;
-}
-
-export type PlayStateView = PlayerStateView | DogStateView;
 
 export interface RawLocation {
   id: string;
@@ -284,6 +261,36 @@ export interface RawLocation {
   notes: string;
 }
 
+export interface AdminLLMAttempt {
+  stage: string;
+  model: string;
+  response_mode: string;
+  status_code: number | null;
+  finish_reason: string | null;
+  latency_ms: number;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  reasoning_tokens?: number;
+  error: string | null;
+}
+
+export interface AdminLLMTrace {
+  step_hours?: number;
+  arbiter_model?: string;
+  arbiter_fallback_json_object?: boolean;
+  arbiter_attempts?: AdminLLMAttempt[];
+  narrator_model?: string;
+  narrator_fallback_json_object?: boolean;
+  narrator_attempts?: AdminLLMAttempt[];
+  pre_warnings?: string[];
+  patch_warnings?: string[];
+  applied_ops?: number;
+  skipped_ops?: number;
+  error?: string;
+  attempts?: AdminLLMAttempt[];
+  [key: string]: unknown;
+}
+
 export interface AdminTurnRecord {
   id: number;
   room_code: string;
@@ -291,7 +298,7 @@ export interface AdminTurnRecord {
   status: string;
   actions: unknown;
   rolls: unknown;
-  llm_trace: unknown;
+  llm_trace: AdminLLMTrace | null;
   narrative: unknown;
   created_at: string;
 }
@@ -303,13 +310,14 @@ export interface AdminStateView {
     phase: GamePhase;
     turn: number;
     max_turns: number;
+    start_datetime: string;
+    current_datetime: string;
     elapsed_hours: number;
     current_step_hours: number;
     display_date: string;
     region: string;
     weather: string;
     temperature_c: number;
-    difficulty: Difficulty;
     pvp_enabled: boolean;
     infrastructure: Infrastructure;
     players: PublicPlayer[];
@@ -322,11 +330,16 @@ export interface AdminStateView {
     secret_log: string[];
     squads: Squad[];
     submissions: PlayerSubmissionView[];
+    pending_rolls: {
+      public_rolls: RollResult[];
+      secret_rolls: Record<string, RollResult>;
+      defense_rolls: Record<string, RollResult>;
+    } | null;
     last_public_rolls: RollResult[];
     last_secret_rolls: Record<string, RollResult>;
     last_narrative: NarratorOutput | null;
     last_player_notes: Record<string, string>;
-    last_dog_hints: Record<string, string>;
+    last_player_deltas: Record<string, PlayerTurnDelta>;
   };
   epilogue: EpilogueOutput | null;
   turns: AdminTurnRecord[];
@@ -334,8 +347,14 @@ export interface AdminStateView {
 
 export interface RollsReadyEvent {
   turn: number;
-  public_rolls: RollResult[];
+  public_rolls: HostPublicRoll[];
+  my_public_roll?: RollResult | null;
   secret_roll?: RollResult | null;
   secret_rolls?: Record<string, RollResult>;
   defense_rolls?: Record<string, RollResult>;
+}
+
+export interface CountdownStartedEvent {
+  seconds: number;
+  ends_at: string;
 }

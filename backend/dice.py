@@ -3,24 +3,19 @@ from __future__ import annotations
 import random
 
 from backend.models import (
-    Difficulty,
     GameState,
     Player,
-    PlayerSubmission,
     RollBand,
     RollModifiers,
     RollResult,
     TurnRolls,
 )
 
-MODE_MODIFIERS: dict[Difficulty, int] = {
-    "easy": 15,
-    "realistic": 0,
-    "hardcore": -15,
-}
-
 MIN_MODIFIER = -40
 MAX_MODIFIER = 40
+SQUAD_HELP_BONUS = 3
+SQUAD_SECRET_PENALTY = -3
+SOLO_SECRET_PENALTY = -10
 
 
 def clamp(value: int, low: int, high: int) -> int:
@@ -64,13 +59,7 @@ def roll_single_d100(
     participant_ids: list[str] | None = None,
     label: str = "",
 ) -> RollResult:
-    raw_total = (
-        modifiers.mode
-        + modifiers.help
-        + modifiers.state
-        + modifiers.secret
-        + modifiers.dog
-    )
+    raw_total = modifiers.help + modifiers.state + modifiers.secret
     modifier_total = clamp(raw_total, MIN_MODIFIER, MAX_MODIFIER)
     effective_roll = clamp(natural_roll + modifier_total, 1, 100)
     return RollResult(
@@ -89,48 +78,29 @@ def roll_single_d100(
     )
 
 
-def _collect_dog_buff_targets(
-    players_by_id: dict[str, Player],
-    subs_by_player: dict[str, PlayerSubmission],
-) -> set[str]:
-    """Return active human player IDs buffed by an active dog in the SAME location."""
-    buffed: set[str] = set()
-    for player in players_by_id.values():
-        if player.entity_type != "dog" or player.status != "active":
-            continue
-        sub = subs_by_player.get(player.id)
-        if not sub or sub.dog_sense_mode != "buff" or not sub.dog_sense_target_id:
-            continue
-        target = players_by_id.get(sub.dog_sense_target_id)
-        if (
-            target is not None
-            and target.entity_type == "human"
-            and target.status == "active"
-            and target.location_id == player.location_id
-        ):
-            buffed.add(target.id)
-    return buffed
-
-
 def roll_turn_dice(
     state: GameState,
     rng: random.Random | None = None,
 ) -> TurnRolls:
-    """Roll all d100 dice for the current turn. Dogs NEVER roll."""
+    """Roll all d100 dice for the current turn.
+
+    Rules:
+    - AFK players (`is_afk == True`) do NOT get public or secret rolls.
+    - Squad roll: +3 per member beyond the creator (no artificial +10 cap; total clamped [-40, +40]).
+    - Secret in squad: -3 to the shared squad roll per squad member with non-empty secret_intent.
+    - Secret in solo: -10 to the solo player's main roll.
+    - Crits depend STRICTLY on natural_roll (1-2 / 99-100).
+    """
     generator = rng or random.Random()
-    players_by_id = {p.id: p for p in state.players}
     subs_by_player = {s.player_id: s for s in state.submissions}
-    active_humans = [
-        p for p in state.players if p.entity_type == "human" and p.status == "active"
-    ]
-    mode_mod = MODE_MODIFIERS[state.difficulty]
-    buffed_ids = _collect_dog_buff_targets(players_by_id, subs_by_player)
+    active_players = [p for p in state.players if p.status == "active"]
+    acting_players = [p for p in active_players if not p.is_afk]
 
     valid_squads = {sq.id: sq for sq in state.squads}
     squad_members: dict[str, list[Player]] = {sq.id: [] for sq in state.squads}
     solo_players: list[Player] = []
 
-    for player in active_humans:
+    for player in acting_players:
         sub = subs_by_player.get(player.id)
         if sub and sub.squad_id and sub.squad_id in valid_squads:
             squad_members[sub.squad_id].append(player)
@@ -141,7 +111,7 @@ def roll_turn_dice(
     secret_rolls: dict[str, RollResult] = {}
     defense_rolls: dict[str, RollResult] = {}
 
-    # 1. One shared roll per active squad (uses leader state + help bonus)
+    # 1. One shared roll per active squad
     for squad in state.squads:
         members = squad_members[squad.id]
         if not members:
@@ -150,16 +120,18 @@ def roll_turn_dice(
             (m for m in members if m.id == squad.creator_player_id),
             members[0],
         )
-        leader_sub = subs_by_player.get(leader.id)
-        leader_has_secret = bool(leader_sub and leader_sub.secret_intent.strip())
-        help_mod = min(10, 5 * (len(members) - 1))
-        dog_mod = 10 if any(m.id in buffed_ids for m in members) else 0
+        helpers_count = max(0, len(members) - 1)
+        help_mod = SQUAD_HELP_BONUS * helpers_count
+        secret_count = sum(
+            1
+            for m in members
+            if (sub := subs_by_player.get(m.id)) is not None and sub.secret_intent.strip()
+        )
+        secret_mod = SQUAD_SECRET_PENALTY * secret_count
         modifiers = RollModifiers(
-            mode=mode_mod,
             help=help_mod,
             state=compute_state_modifier(leader),
-            secret=-10 if leader_has_secret else 0,
-            dog=dog_mod,
+            secret=secret_mod,
         )
         public_rolls.append(
             roll_single_d100(
@@ -175,16 +147,14 @@ def roll_turn_dice(
             )
         )
 
-    # 2. One roll per solo active human
+    # 2. One roll per solo active non-AFK player
     for player in solo_players:
         sub = subs_by_player.get(player.id)
         has_secret = bool(sub and sub.secret_intent.strip())
         modifiers = RollModifiers(
-            mode=mode_mod,
             help=0,
             state=compute_state_modifier(player),
-            secret=-10 if has_secret else 0,
-            dog=10 if player.id in buffed_ids else 0,
+            secret=SOLO_SECRET_PENALTY if has_secret else 0,
         )
         public_rolls.append(
             roll_single_d100(
@@ -199,17 +169,15 @@ def roll_turn_dice(
             )
         )
 
-    # 3. Private secret_intent roll for each active human with non-empty secret_intent
-    for player in active_humans:
+    # 3. Private secret_intent roll for each active non-AFK player with non-empty secret_intent
+    for player in acting_players:
         sub = subs_by_player.get(player.id)
         if not sub or not sub.secret_intent.strip():
             continue
         modifiers = RollModifiers(
-            mode=mode_mod,
             help=0,
             state=compute_state_modifier(player),
             secret=0,
-            dog=0,
         )
         secret_rolls[player.id] = roll_single_d100(
             roll_id=f"roll_secret_{player.id}",
@@ -222,15 +190,13 @@ def roll_turn_dice(
             label=f"Секретное действие: {player.name}",
         )
 
-    # 4. Hidden defense_roll per active human when PvP is enabled
+    # 4. Hidden defense_roll per active player when PvP is enabled
     if state.pvp_enabled:
-        for player in active_humans:
+        for player in active_players:
             modifiers = RollModifiers(
-                mode=mode_mod,
                 help=0,
                 state=compute_state_modifier(player),
                 secret=0,
-                dog=0,
             )
             defense_rolls[player.id] = roll_single_d100(
                 roll_id=f"roll_def_{player.id}",

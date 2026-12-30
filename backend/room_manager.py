@@ -2,19 +2,27 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import random
 import secrets
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from fastapi import WebSocket
 
 from backend.config import get_settings
 from backend.db import Database
-from backend.decay import SEASON_BASE_TEMP, format_display_date, time_of_day_for_hour
+from backend.decay import (
+    SEASON_BASE_TEMP,
+    format_display_date,
+    format_iso_datetime,
+    parse_iso_datetime,
+    season_for_month,
+    time_of_day_for_hour,
+)
 from backend.llm_client import LLMCallError, OpenRouterClient, StructuredLLMClient
 from backend.models import (
-    Difficulty,
     EpilogueOutput,
     GameState,
     Gender,
@@ -26,25 +34,29 @@ from backend.models import (
     Season,
     Squad,
     TurnRolls,
-    Vehicle,
 )
-from backend.patcher import CARRIED_LIMIT, all_humans_dead, spawn_dogs_for_dead_players
+from backend.patcher import CARRIED_LIMIT, all_players_dead
 from backend.pipeline import run_epilogue, run_turn
 from backend.projections import (
     admin_projection,
     host_projection,
+    host_public_roll,
     player_projection,
 )
 
 ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 ALLOWED_STEP_HOURS = (4, 12, 24, 72, 168, 720)
+SQUAD_GOAL_MAX_LEN = 200
+SQUAD_ACTION_MAX_LEN = 300
+SOLO_ACTION_MAX_LEN = 400
+SECRET_INTENT_MAX_LEN = 300
+DEFAULT_COUNTDOWN_SECONDS = 5.0
 
 _BOT_TEMPLATES: tuple[dict[str, Any], ...] = (
     {
         "name": "Сергей",
         "age": 31,
         "gender": "M",
-        "traits": ["Спокойный", "Запасливый"],
         "personal_goal": "Найти надёжную машину и генератор",
         "skills": {"driving": 2, "mechanics": 2, "survival": 1},
         "carried": ["Ключи", "Фонарик", "Мультитул"],
@@ -53,7 +65,6 @@ _BOT_TEMPLATES: tuple[dict[str, Any], ...] = (
         "name": "Ольга",
         "age": 28,
         "gender": "F",
-        "traits": ["Внимательная", "Решительная"],
         "personal_goal": "Собрать запас медикаментов для группы",
         "skills": {"medicine": 2, "crafting": 1, "survival": 1},
         "carried": ["Аптечка", "Блокнот", "Бутылка воды"],
@@ -62,7 +73,6 @@ _BOT_TEMPLATES: tuple[dict[str, Any], ...] = (
         "name": "Дмитрий",
         "age": 34,
         "gender": "M",
-        "traits": ["Упрямый", "Любопытный"],
         "personal_goal": "Разобраться с резервным питанием",
         "skills": {"electronics": 2, "mechanics": 1, "driving": 1},
         "carried": ["Пауэрбанк", "Отвёртка", "Изолента"],
@@ -71,7 +81,6 @@ _BOT_TEMPLATES: tuple[dict[str, Any], ...] = (
         "name": "Елена",
         "age": 26,
         "gender": "F",
-        "traits": ["Осторожная", "Находчивая"],
         "personal_goal": "Добраться до загородного дома",
         "skills": {"survival": 2, "crafting": 2, "medicine": 1},
         "carried": ["Термос", "Нож", "Спички"],
@@ -118,7 +127,7 @@ class WSConnection:
 
 def build_prologue(
     *,
-    start_hour: int,
+    display_date: str,
     season: Season,
     region: str,
 ) -> str:
@@ -130,7 +139,7 @@ def build_prologue(
     }[season]
     return (
         f"Прошло четыре часа с момента, когда в один миг исчезли все люди в мире. "
-        f"Начало {season_ru}, {region}, около {start_hour:02d}:00. Сначала вы разошлись "
+        f"{display_date} ({season_ru}), {region}. Сначала вы разошлись "
         f"по обычным делам, потом заметили застывшие машины, пустые улицы и пропажу близких. "
         f"Пережив первый шок и не найдя ни одной живой души вокруг, вы собрались в стартовой точке."
     )
@@ -194,12 +203,15 @@ class RoomManager:
         *,
         llm_client: StructuredLLMClient | None = None,
         rng: random.Random | None = None,
+        countdown_seconds: float = DEFAULT_COUNTDOWN_SECONDS,
     ) -> None:
         self.db = db
         self._llm_client = llm_client
         self.rng = rng or random.Random()
+        self.countdown_seconds = countdown_seconds
         self._locks: dict[str, asyncio.Lock] = {}
         self._connections: dict[str, list[WSConnection]] = {}
+        self._countdown_tasks: dict[str, asyncio.Task[None]] = {}
 
     def _get_lock(self, room_code: str) -> asyncio.Lock:
         lock = self._locks.get(room_code)
@@ -226,7 +238,7 @@ class RoomManager:
     # ------------------------------------------------------------------
 
     async def recover_stuck_rooms(self) -> list[str]:
-        """Restore any rooms left in RESOLVING phase back to PLANNING."""
+        """Restore any rooms left in RESOLVING phase back to PLANNING (preserving pending_rolls)."""
         stuck_codes = await self.db.list_resolving_room_codes()
         recovered: list[str] = []
         for code in stuck_codes:
@@ -245,6 +257,7 @@ class RoomManager:
                         latest_turn["state_before_json"]
                     )
                     restored.phase = "PLANNING"
+                    restored.pending_rolls = current_state.pending_rolls
                     restored.turn_version = max(
                         restored.turn_version, current_state.turn_version
                     ) + 1
@@ -266,7 +279,55 @@ class RoomManager:
         return recovered
 
     # ------------------------------------------------------------------
-    # WebSocket management & SPEC.md §7.3 events
+    # 5-second countdown before RESOLVING
+    # ------------------------------------------------------------------
+
+    def has_active_countdown(self, room_code: str) -> bool:
+        code = _normalize_code(room_code)
+        task = self._countdown_tasks.get(code)
+        return task is not None and not task.done()
+
+    async def cancel_countdown(self, room_code: str, *, broadcast: bool = True) -> bool:
+        code = _normalize_code(room_code)
+        task = self._countdown_tasks.pop(code, None)
+        if task is None or task.done():
+            return False
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        if broadcast:
+            await self.broadcast_event(code, "countdown_cancelled", {"room_code": code})
+        return True
+
+    async def start_countdown(self, room_code: str) -> str:
+        code = _normalize_code(room_code)
+        await self.cancel_countdown(code, broadcast=False)
+        ends_at = (
+            datetime.now(timezone.utc) + timedelta(seconds=self.countdown_seconds)
+        ).isoformat()
+        seconds_int = max(1, int(math.ceil(self.countdown_seconds)))
+
+        async def _runner() -> None:
+            try:
+                await asyncio.sleep(self.countdown_seconds)
+                # Pop self before resolving so resolve_turn doesn't try to cancel itself
+                self._countdown_tasks.pop(code, None)
+                await self.resolve_turn(code, force=False, suppress_errors=True)
+            except asyncio.CancelledError:
+                return
+
+        self._countdown_tasks[code] = asyncio.create_task(_runner())
+        await self.broadcast_event(
+            code,
+            "countdown_started",
+            {"seconds": seconds_int, "ends_at": ends_at},
+        )
+        return ends_at
+
+    # ------------------------------------------------------------------
+    # WebSocket management & events
     # ------------------------------------------------------------------
 
     async def connect_ws(
@@ -318,6 +379,20 @@ class RoomManager:
             return player_projection(state, conn.player_id, epilogue=epilogue)
         raise UnauthorizedError("Missing player_id for player WebSocket")
 
+    async def broadcast_event(
+        self, room_code: str, event_type: str, payload: dict[str, Any]
+    ) -> None:
+        code = _normalize_code(room_code)
+        conns = list(self._connections.get(code, []))
+        dead: list[WSConnection] = []
+        for conn in conns:
+            try:
+                await conn.websocket.send_json({"type": event_type, "data": payload})
+            except Exception:  # noqa: BLE001
+                dead.append(conn)
+        for conn in dead:
+            self.disconnect_ws(code, conn)
+
     async def broadcast_state(
         self,
         room_code: str,
@@ -356,7 +431,7 @@ class RoomManager:
                         continue
                     data = player_projection(state, conn.player_id, epilogue=epilogue)
                 await conn.websocket.send_json({"type": "state_updated", "data": data})
-            except Exception:  # noqa: BLE001 — drop dead sockets safely
+            except Exception:  # noqa: BLE001
                 dead.append(conn)
 
         for conn in dead:
@@ -368,46 +443,41 @@ class RoomManager:
         state: GameState,
         rolls: TurnRolls,
     ) -> None:
-        """Send public rolls to all; private secret roll STRICTLY to owner (and admin)."""
+        """Send sanitized rolls to host, full own rolls to owner, and all rolls to admin."""
         code = _normalize_code(room_code)
         conns = list(self._connections.get(code, []))
         if not conns:
             return
 
-        public_list = [r.model_dump() for r in rolls.public_rolls if r.is_public]
-        players_by_id = {p.id: p for p in state.players}
+        sanitized_public = [host_public_roll(r) for r in rolls.public_rolls if r.is_public]
         dead: list[WSConnection] = []
         for conn in conns:
             try:
                 if conn.role == "host":
                     payload: dict[str, Any] = {
                         "turn": state.turn,
-                        "public_rolls": public_list,
+                        "public_rolls": sanitized_public,
                     }
                 elif conn.role == "admin":
                     payload = {
                         "turn": state.turn,
-                        "public_rolls": public_list,
+                        "public_rolls": [r.model_dump() for r in rolls.public_rolls],
                         "secret_rolls": {k: v.model_dump() for k, v in rolls.secret_rolls.items()},
                         "defense_rolls": {k: v.model_dump() for k, v in rolls.defense_rolls.items()},
                     }
                 else:
-                    player = players_by_id.get(conn.player_id or "")
-                    if player is None:
-                        dead.append(conn)
-                        continue
-                    if player.entity_type == "dog":
-                        payload = {
-                            "turn": state.turn,
-                            "public_rolls": public_list,
-                        }
-                    else:
-                        own_secret = rolls.secret_rolls.get(player.id)
-                        payload = {
-                            "turn": state.turn,
-                            "public_rolls": public_list,
-                            "secret_roll": own_secret.model_dump() if own_secret else None,
-                        }
+                    pid = conn.player_id or ""
+                    own_public = next(
+                        (r.model_dump() for r in rolls.public_rolls if pid in r.participant_ids),
+                        None,
+                    )
+                    own_secret = rolls.secret_rolls.get(pid)
+                    payload = {
+                        "turn": state.turn,
+                        "public_rolls": sanitized_public,
+                        "my_public_roll": own_public,
+                        "secret_roll": own_secret.model_dump() if own_secret else None,
+                    }
                 await conn.websocket.send_json({"type": "rolls_ready", "data": payload})
             except Exception:  # noqa: BLE001
                 dead.append(conn)
@@ -416,16 +486,7 @@ class RoomManager:
             self.disconnect_ws(code, conn)
 
     async def broadcast_error(self, room_code: str, message: str) -> None:
-        code = _normalize_code(room_code)
-        conns = list(self._connections.get(code, []))
-        dead: list[WSConnection] = []
-        for conn in conns:
-            try:
-                await conn.websocket.send_json({"type": "error", "data": {"message": message}})
-            except Exception:  # noqa: BLE001
-                dead.append(conn)
-        for conn in dead:
-            self.disconnect_ws(code, conn)
+        await self.broadcast_event(room_code, "error", {"message": message})
 
     # ------------------------------------------------------------------
     # Read views
@@ -466,18 +527,35 @@ class RoomManager:
     async def create_room(
         self,
         *,
-        start_hour: int = 17,
-        season: Season = "summer",
+        start_datetime: str | None = None,
         region: str = "Томская область",
-        difficulty: Difficulty = "realistic",
         max_turns: int = 15,
         pvp_enabled: bool = True,
         room_code: str | None = None,
     ) -> GameState:
-        if not (0 <= start_hour <= 23):
-            raise InvalidActionError("start_hour must be in 0..23")
         if not (1 <= max_turns <= 100):
             raise InvalidActionError("max_turns must be in 1..100")
+
+        if start_datetime and start_datetime.strip():
+            try:
+                start_dt = parse_iso_datetime(start_datetime)
+            except ValueError as exc:
+                raise InvalidActionError(
+                    f"Invalid start_datetime ISO format (expected YYYY-MM-DDTHH:MM): {exc}"
+                ) from exc
+        else:
+            start_dt = datetime.now().replace(second=0, microsecond=0)
+
+        iso_start = format_iso_datetime(start_dt)
+        season = season_for_month(start_dt.month)
+        display_date = format_display_date(start_dt)
+        base_temp = SEASON_BASE_TEMP[season]
+        weather_by_season = {
+            "winter": "Морозно, слабый снег",
+            "spring": "Пасмурно, прохладно",
+            "summer": "Пасмурно, без осадков",
+            "autumn": "Облачно, сырой ветер",
+        }
 
         if room_code:
             code = _normalize_code(room_code)
@@ -488,34 +566,27 @@ class RoomManager:
             while await self.db.get_room(code) is not None:
                 code = _generate_room_code(self.rng)
 
-        display_date, hour = format_display_date(start_hour, 4)
-        base_temp = SEASON_BASE_TEMP[season]
-        weather_by_season = {
-            "winter": "Морозно, слабый снег",
-            "spring": "Пасмурно, прохладно",
-            "summer": "Пасмурно, без осадков",
-            "autumn": "Облачно, сырой ветер",
-        }
+        clean_region = region.strip() or "Томская область"
         state = GameState(
             room_code=code,
             turn=0,
             max_turns=max_turns,
             turn_version=0,
             phase="LOBBY",
-            difficulty=difficulty,
             pvp_enabled=pvp_enabled,
             prologue_text=build_prologue(
-                start_hour=start_hour,
+                display_date=display_date,
                 season=season,
-                region=region.strip() or "Томская область",
+                region=clean_region,
             ),
-            start_hour=start_hour,
+            start_datetime=iso_start,
+            current_datetime=iso_start,
             elapsed_hours=4,
             current_step_hours=4,
             display_date=display_date,
-            time_of_day=time_of_day_for_hour(hour),
+            time_of_day=time_of_day_for_hour(start_dt.hour),
             season=season,
-            region=region.strip() or "Томская область",
+            region=clean_region,
             weather=weather_by_season[season],
             temperature_c=base_temp,
             locations=[
@@ -533,16 +604,7 @@ class RoomManager:
                     stash=["Запасные батарейки", "Свечи"],
                 )
             ],
-            vehicles=[
-                Vehicle(
-                    id="veh_1",
-                    name="Toyota RAV4",
-                    fuel_type="gasoline",
-                    fuel_pct=50,
-                    condition="ok",
-                    location_id="loc_start",
-                )
-            ],
+            vehicles=[],  # No hardcoded starting car
         )
         await self.db.create_room(state)
         return state
@@ -554,7 +616,6 @@ class RoomManager:
         name: str,
         age: int | None = None,
         gender: Gender | None = None,
-        traits: list[str] | None = None,
         personal_goal: str | None = None,
         skills: PlayerSkills | None = None,
         carried: list[str] | None = None,
@@ -578,14 +639,12 @@ class RoomManager:
             if not clean_name:
                 raise InvalidActionError("Player name is required")
 
-            clean_traits = [t.strip() for t in (traits or []) if t.strip()][:3]
             clean_carried = [c.strip() for c in (carried or []) if c.strip()][:CARRIED_LIMIT]
 
             player = Player(
                 id=_next_player_id(state),
                 token=secrets.token_urlsafe(16),
                 is_bot=False,
-                entity_type="human",
                 name=clean_name[:40],
                 age=age,
                 gender=gender,
@@ -595,8 +654,11 @@ class RoomManager:
                 hp=100,
                 stress=35,
                 skills=skills or PlayerSkills(),
-                traits=clean_traits,
-                personal_goal=(personal_goal.strip()[:200] if personal_goal and personal_goal.strip() else None),
+                personal_goal=(
+                    personal_goal.strip()[:200]
+                    if personal_goal and personal_goal.strip()
+                    else None
+                ),
                 carried=clean_carried,
             )
             state.players.append(player)
@@ -614,42 +676,29 @@ class RoomManager:
         name: str | None = None,
         age: int | None = None,
         gender: Gender | None = None,
-        traits: list[str] | None = None,
         personal_goal: str | None = None,
         skills: PlayerSkills | None = None,
         carried: list[str] | None = None,
-        dog_name: str | None = None,
-        dog_description: str | None = None,
     ) -> tuple[Player, GameState]:
         code = _normalize_code(room_code)
         async with self._get_lock(code):
             state, epilogue = await self._require_room(code)
             player = _find_player_by_token(state, token)
 
-            if player.entity_type == "dog":
-                if state.phase not in ("PLANNING", "REVIEW"):
-                    raise ConflictError("Dog profile can only be updated in PLANNING or REVIEW")
-                if dog_name is not None and dog_name.strip():
-                    player.dog_name = dog_name.strip()[:40]
-                if dog_description is not None:
-                    player.dog_description = dog_description.strip()[:200] or None
-            else:
-                if state.phase != "LOBBY":
-                    raise ConflictError("Human profile can only be edited in LOBBY")
-                if name is not None and name.strip():
-                    player.name = name.strip()[:40]
-                if age is not None:
-                    player.age = age
-                if gender is not None:
-                    player.gender = gender
-                if traits is not None:
-                    player.traits = [t.strip() for t in traits if t.strip()][:3]
-                if personal_goal is not None:
-                    player.personal_goal = personal_goal.strip()[:200] or None
-                if skills is not None:
-                    player.skills = skills
-                if carried is not None:
-                    player.carried = [c.strip() for c in carried if c.strip()][:CARRIED_LIMIT]
+            if state.phase != "LOBBY":
+                raise ConflictError("Profile can only be edited in LOBBY")
+            if name is not None and name.strip():
+                player.name = name.strip()[:40]
+            if age is not None:
+                player.age = age
+            if gender is not None:
+                player.gender = gender
+            if personal_goal is not None:
+                player.personal_goal = personal_goal.strip()[:200] or None
+            if skills is not None:
+                player.skills = skills
+            if carried is not None:
+                player.carried = [c.strip() for c in carried if c.strip()][:CARRIED_LIMIT]
 
             state.turn_version += 1
             await self.db.save_room(state, epilogue=epilogue)
@@ -669,7 +718,7 @@ class RoomManager:
             state.turn_version += 1
             if not state.prologue_text:
                 state.prologue_text = build_prologue(
-                    start_hour=state.start_hour,
+                    display_date=state.display_date,
                     season=state.season,
                     region=state.region,
                 )
@@ -681,9 +730,7 @@ class RoomManager:
     async def set_step_hours(self, room_code: str, step_hours: int) -> GameState:
         code = _normalize_code(room_code)
         if step_hours not in ALLOWED_STEP_HOURS:
-            raise InvalidActionError(
-                f"step_hours must be one of {ALLOWED_STEP_HOURS}"
-            )
+            raise InvalidActionError(f"step_hours must be one of {ALLOWED_STEP_HOURS}")
         async with self._get_lock(code):
             state, epilogue = await self._require_room(code)
             if state.phase not in ("LOBBY", "PLANNING", "REVIEW"):
@@ -695,21 +742,26 @@ class RoomManager:
         await self.broadcast_state(code, state, epilogue)
         return state
 
+    # ------------------------------------------------------------------
+    # Squads management
+    # ------------------------------------------------------------------
+
     async def create_squad(
         self, room_code: str, *, token: str, goal_text: str
     ) -> tuple[Squad, GameState]:
         code = _normalize_code(room_code)
-        clean_goal = goal_text.strip()[:120]
+        clean_goal = goal_text.strip()[:SQUAD_GOAL_MAX_LEN]
         if not clean_goal:
             raise InvalidActionError("squad goal_text is required")
 
+        await self.cancel_countdown(code, broadcast=True)
         async with self._get_lock(code):
             state, epilogue = await self._require_room(code)
             if state.phase != "PLANNING":
                 raise ConflictError("Squads can only be created during PLANNING")
             player = _find_player_by_token(state, token)
-            if player.entity_type != "human" or player.status != "active":
-                raise InvalidActionError("Only active human players can create squads")
+            if player.status != "active":
+                raise InvalidActionError("Only active players can create squads")
 
             squad = Squad(
                 id=_next_squad_id(state),
@@ -726,16 +778,87 @@ class RoomManager:
                 else PlayerSubmission(player_id=player.id, squad_id=squad.id)
             )
             _upsert_submission(state, sub)
+            state.pending_rolls = None
             state.turn_version += 1
             await self.db.save_room(state, epilogue=epilogue)
 
         await self.broadcast_state(code, state, epilogue)
         return squad, state
 
+    async def edit_squad(
+        self, room_code: str, *, token: str, squad_id: str, goal_text: str
+    ) -> tuple[Squad, GameState]:
+        code = _normalize_code(room_code)
+        clean_goal = goal_text.strip()[:SQUAD_GOAL_MAX_LEN]
+        if not clean_goal:
+            raise InvalidActionError("squad goal_text is required")
+
+        await self.cancel_countdown(code, broadcast=True)
+        async with self._get_lock(code):
+            state, epilogue = await self._require_room(code)
+            if state.phase != "PLANNING":
+                raise ConflictError("Squads can only be edited during PLANNING")
+            player = _find_player_by_token(state, token)
+            squad = next((s for s in state.squads if s.id == squad_id), None)
+            if squad is None:
+                raise InvalidActionError(f"Squad '{squad_id}' not found")
+            if squad.creator_player_id != player.id:
+                raise UnauthorizedError("Only the squad creator can edit the squad")
+
+            squad.goal_text = clean_goal
+            for idx, sub in enumerate(state.submissions):
+                if sub.squad_id == squad_id:
+                    state.submissions[idx] = sub.model_copy(update={"is_ready": False})
+            state.pending_rolls = None
+            state.turn_version += 1
+            await self.db.save_room(state, epilogue=epilogue)
+
+        await self.broadcast_state(code, state, epilogue)
+        return squad, state
+
+    async def kick_from_squad(
+        self, room_code: str, *, token: str, squad_id: str, target_player_id: str
+    ) -> GameState:
+        code = _normalize_code(room_code)
+        await self.cancel_countdown(code, broadcast=True)
+        async with self._get_lock(code):
+            state, epilogue = await self._require_room(code)
+            if state.phase != "PLANNING":
+                raise ConflictError("Squads can only be modified during PLANNING")
+            player = _find_player_by_token(state, token)
+            squad = next((s for s in state.squads if s.id == squad_id), None)
+            if squad is None:
+                raise InvalidActionError(f"Squad '{squad_id}' not found")
+            if squad.creator_player_id != player.id:
+                raise UnauthorizedError("Only the squad creator can kick members")
+            if target_player_id == player.id:
+                raise InvalidActionError("Creator cannot kick self; delete the squad instead")
+
+            found = False
+            for idx, sub in enumerate(state.submissions):
+                if sub.player_id == target_player_id and sub.squad_id == squad_id:
+                    state.submissions[idx] = sub.model_copy(
+                        update={"squad_id": None, "is_ready": False}
+                    )
+                    found = True
+                    break
+            if not found:
+                raise InvalidActionError(
+                    f"Player '{target_player_id}' is not in squad '{squad_id}'"
+                )
+
+            state.pending_rolls = None
+            state.turn_version += 1
+            await self.db.save_room(state, epilogue=epilogue)
+
+        await self.broadcast_state(code, state, epilogue)
+        return state
+
     async def delete_squad(
         self, room_code: str, *, token: str, squad_id: str
     ) -> GameState:
         code = _normalize_code(room_code)
+        await self.cancel_countdown(code, broadcast=True)
         async with self._get_lock(code):
             state, epilogue = await self._require_room(code)
             if state.phase != "PLANNING":
@@ -751,8 +874,9 @@ class RoomManager:
             for idx, sub in enumerate(state.submissions):
                 if sub.squad_id == squad_id:
                     state.submissions[idx] = sub.model_copy(
-                        update={"squad_id": None, "role_tag": None, "is_ready": False}
+                        update={"squad_id": None, "is_ready": False}
                     )
+            state.pending_rolls = None
             state.turn_version += 1
             await self.db.save_room(state, epilogue=epilogue)
 
@@ -763,13 +887,14 @@ class RoomManager:
         self, room_code: str, *, token: str, squad_id: str | None
     ) -> GameState:
         code = _normalize_code(room_code)
+        await self.cancel_countdown(code, broadcast=True)
         async with self._get_lock(code):
             state, epilogue = await self._require_room(code)
             if state.phase != "PLANNING":
                 raise ConflictError("Squad membership can only change during PLANNING")
             player = _find_player_by_token(state, token)
-            if player.entity_type != "human" or player.status != "active":
-                raise InvalidActionError("Only active human players can join squads")
+            if player.status != "active":
+                raise InvalidActionError("Only active players can join squads")
             if squad_id is not None and not any(s.id == squad_id for s in state.squads):
                 raise InvalidActionError(f"Squad '{squad_id}' not found")
 
@@ -777,17 +902,12 @@ class RoomManager:
                 (s for s in state.submissions if s.player_id == player.id), None
             )
             sub = (
-                existing.model_copy(
-                    update={
-                        "squad_id": squad_id,
-                        "role_tag": existing.role_tag if squad_id else None,
-                        "is_ready": False,
-                    }
-                )
+                existing.model_copy(update={"squad_id": squad_id, "is_ready": False})
                 if existing
                 else PlayerSubmission(player_id=player.id, squad_id=squad_id)
             )
             _upsert_submission(state, sub)
+            state.pending_rolls = None
             state.turn_version += 1
             await self.db.save_room(state, epilogue=epilogue)
 
@@ -800,15 +920,14 @@ class RoomManager:
         *,
         token: str,
         squad_id: str | None = None,
-        role_tag: str | None = None,
         action_text: str = "",
         secret_intent: str = "",
-        dog_sense_mode: Literal["hint", "buff"] | None = None,
-        dog_sense_target_id: str | None = None,
         is_ready: bool = True,
+        auto_resolve: bool = True,
     ) -> tuple[GameState, bool]:
-        """Save player submission and report whether all active non-AFK players are now ready."""
+        """Save submission, cancel countdown on edits, and start 5s countdown if all ready."""
         code = _normalize_code(room_code)
+        await self.cancel_countdown(code, broadcast=True)
         async with self._get_lock(code):
             state, epilogue = await self._require_room(code)
             if state.phase != "PLANNING":
@@ -817,72 +936,38 @@ class RoomManager:
             if player.status != "active":
                 raise InvalidActionError("Only active players can submit actions")
 
-            if player.entity_type == "dog":
-                if secret_intent.strip():
-                    raise InvalidActionError("Dogs cannot submit secret_intent")
-                if squad_id is not None:
-                    raise InvalidActionError("Dogs cannot join squads")
-                target_id = dog_sense_target_id
-                if dog_sense_mode == "buff":
-                    if not target_id:
-                        raise InvalidActionError(
-                            "dog_sense_target_id is required when dog_sense_mode='buff'"
-                        )
-                    target = next((p for p in state.players if p.id == target_id), None)
-                    if (
-                        target is None
-                        or target.entity_type != "human"
-                        or target.status != "active"
-                        or target.location_id != player.location_id
-                    ):
-                        raise InvalidActionError(
-                            "Dog buff target must be an active human in the same location"
-                        )
-                else:
-                    target_id = None
+            if squad_id is not None and not any(s.id == squad_id for s in state.squads):
+                raise InvalidActionError(f"Squad '{squad_id}' not found")
 
-                submission = PlayerSubmission(
-                    player_id=player.id,
-                    squad_id=None,
-                    role_tag=None,
-                    action_text=action_text.strip()[:250],
-                    secret_intent="",
-                    dog_sense_mode=dog_sense_mode,
-                    dog_sense_target_id=target_id,
-                    is_ready=is_ready,
-                )
-            else:
-                if dog_sense_mode is not None or dog_sense_target_id is not None:
-                    raise InvalidActionError("Only dogs can use dog_sense_mode")
-                if squad_id is not None and not any(s.id == squad_id for s in state.squads):
-                    raise InvalidActionError(f"Squad '{squad_id}' not found")
-                clean_action = action_text.strip()[:250]
-                if is_ready and squad_id is None and not clean_action:
-                    raise InvalidActionError("Solo action_text is required when ready")
+            max_action_len = SQUAD_ACTION_MAX_LEN if squad_id else SOLO_ACTION_MAX_LEN
+            clean_action = action_text.strip()[:max_action_len]
+            if is_ready and squad_id is None and not clean_action:
+                raise InvalidActionError("Solo action_text is required when ready")
 
-                submission = PlayerSubmission(
-                    player_id=player.id,
-                    squad_id=squad_id,
-                    role_tag=role_tag.strip()[:40] if role_tag else None,
-                    action_text=clean_action,
-                    secret_intent=secret_intent.strip()[:200],
-                    dog_sense_mode=None,
-                    dog_sense_target_id=None,
-                    is_ready=is_ready,
-                )
+            submission = PlayerSubmission(
+                player_id=player.id,
+                squad_id=squad_id,
+                action_text=clean_action,
+                secret_intent=secret_intent.strip()[:SECRET_INTENT_MAX_LEN],
+                is_ready=is_ready,
+            )
 
             _upsert_submission(state, submission)
+            state.pending_rolls = None
             state.turn_version += 1
-            should_auto_resolve = is_ready and all_active_ready(state)
+            should_countdown = bool(auto_resolve and is_ready and all_active_ready(state))
             await self.db.save_room(state, epilogue=epilogue)
 
         await self.broadcast_state(code, state, epilogue)
-        return state, should_auto_resolve
+        if should_countdown:
+            await self.start_countdown(code)
+        return state, should_countdown
 
     async def toggle_afk(
         self, room_code: str, player_id: str, is_afk: bool | None = None
     ) -> GameState:
         code = _normalize_code(room_code)
+        await self.cancel_countdown(code, broadcast=True)
         async with self._get_lock(code):
             state, epilogue = await self._require_room(code)
             player = next((p for p in state.players if p.id == player_id), None)
@@ -904,9 +989,11 @@ class RoomManager:
         room_code: str,
         *,
         force: bool = False,
+        reuse_pending_rolls: bool = False,
         suppress_errors: bool = False,
     ) -> tuple[GameState, EpilogueOutput | None]:
         code = _normalize_code(room_code)
+        await self.cancel_countdown(code, broadcast=False)
         async with self._get_lock(code):
             loaded = await self.db.get_room(code)
             if loaded is None:
@@ -922,7 +1009,7 @@ class RoomManager:
             if not force and not all_active_ready(state):
                 subs = {s.player_id: s for s in state.submissions}
                 unready = [
-                    p.name if p.entity_type == "human" else (p.dog_name or p.id)
+                    p.name
                     for p in state.players
                     if p.status == "active"
                     and not p.is_afk
@@ -932,8 +1019,23 @@ class RoomManager:
                     return state, None
                 raise ConflictError(f"Players not ready: {', '.join(unready)}")
 
+            if reuse_pending_rolls:
+                if state.pending_rolls is None:
+                    if suppress_errors:
+                        return state, None
+                    raise ConflictError("No saved pending_rolls available to retry")
+                saved_rolls: TurnRolls | None = state.pending_rolls.model_copy(deep=True)
+            else:
+                saved_rolls = None
+
             state_before = state.model_copy(deep=True)
+            state_before.pending_rolls = None
             state_before_json = state_before.model_dump_json()
+            prior_summary = (
+                state.last_narrative.public_summary
+                if state.last_narrative
+                else state.previous_summary
+            )
             actions_json = json.dumps(
                 {
                     "step_hours": state.current_step_hours,
@@ -955,17 +1057,20 @@ class RoomManager:
             state.last_secret_rolls = {}
             state.last_narrative = None
             state.last_player_notes = {}
-            state.last_dog_hints = {}
+            state.last_player_deltas = {}
             state.turn_version += 1
             latest_version = state.turn_version
             await self.db.save_room(state, preserve_epilogue=False)
             await self.broadcast_state(code, state)
 
             async def on_rolls_ready(mid_state: GameState, rolls: TurnRolls) -> None:
-                nonlocal latest_version
+                nonlocal latest_version, saved_rolls
+                saved_rolls = rolls.model_copy(deep=True)
                 latest_version += 1
                 mid_state.room_code = code
+                mid_state.pending_rolls = rolls
                 mid_state.turn_version = latest_version
+                await self.db.update_turn_rolls(turn_id, rolls_json=rolls.model_dump_json())
                 await self.db.save_room(mid_state, preserve_epilogue=False)
                 await self.broadcast_rolls_ready(code, mid_state, rolls)
                 await self.broadcast_state(code, mid_state)
@@ -976,11 +1081,14 @@ class RoomManager:
                     step_hours=step_hours,
                     llm_client=self._get_llm_client(),
                     rng=self.rng,
+                    existing_rolls=saved_rolls,
+                    previous_summary=prior_summary,
                     on_rolls_ready=on_rolls_ready,
                 )
-            except Exception as exc:  # noqa: BLE001 — restore snapshot safely on LLM failure
+            except Exception as exc:  # noqa: BLE001 — preserve pending_rolls on LLM failure
                 latest_version += 1
                 restored = state_before.model_copy(deep=True)
+                restored.pending_rolls = saved_rolls
                 restored.turn_version = latest_version
                 await self.db.save_room(restored, preserve_epilogue=False)
                 trace_payload: dict[str, Any] = {"error": str(exc)}
@@ -997,6 +1105,7 @@ class RoomManager:
                 raise
 
             final_state = result.state
+            final_state.pending_rolls = None
             latest_version += 1
             final_state.turn_version = latest_version
 
@@ -1037,10 +1146,10 @@ class RoomManager:
                     latest_version += 1
                     final_state.turn_version = latest_version
                     await self.db.save_room(final_state, epilogue=epilogue_out)
-                except Exception as exc:  # noqa: BLE001 — keep EPILOGUE phase so host can retry
+                except Exception as exc:  # noqa: BLE001
                     await self.broadcast_error(
                         code,
-                        f"Все люди погибли, но генерация эпилога не удалась: {exc}",
+                        f"Все игроки погибли, но генерация эпилога не удалась: {exc}",
                     )
 
             await self.broadcast_state(code, final_state, epilogue_out)
@@ -1051,31 +1160,30 @@ class RoomManager:
     ) -> tuple[GameState, EpilogueOutput | None]:
         code = _normalize_code(room_code)
         if step_hours is not None and step_hours not in ALLOWED_STEP_HOURS:
-            raise InvalidActionError(
-                f"step_hours must be one of {ALLOWED_STEP_HOURS}"
-            )
+            raise InvalidActionError(f"step_hours must be one of {ALLOWED_STEP_HOURS}")
         async with self._get_lock(code):
             state, _ = await self._require_room(code)
             if state.phase != "REVIEW":
                 raise ConflictError("Next turn is only available from REVIEW")
 
-            if all_humans_dead(state):
+            if all_players_dead(state):
                 state, ep_res = await run_epilogue(state, self._get_llm_client())
                 state.turn_version += 1
                 await self.db.save_room(state, epilogue=ep_res.parsed)
                 await self.broadcast_state(code, state, ep_res.parsed)
                 return state, ep_res.parsed
 
-            # Dead humans transition to immortal dogs on the NEXT turn (SPEC.md §1.7)
-            spawn_dogs_for_dead_players(state)
+            if state.last_narrative is not None:
+                state.previous_summary = state.last_narrative.public_summary
 
             state.squads = []
             state.submissions = []
+            state.pending_rolls = None
             state.last_public_rolls = []
             state.last_secret_rolls = {}
             state.last_narrative = None
             state.last_player_notes = {}
-            state.last_dog_hints = {}
+            state.last_player_deltas = {}
             if step_hours is not None:
                 state.current_step_hours = step_hours
             state.phase = "PLANNING"
@@ -1087,6 +1195,7 @@ class RoomManager:
 
     async def rollback_turn(self, room_code: str) -> GameState:
         code = _normalize_code(room_code)
+        await self.cancel_countdown(code, broadcast=True)
         async with self._get_lock(code):
             current, _ = await self._require_room(code)
             if current.phase not in ("REVIEW", "EPILOGUE", "PLANNING"):
@@ -1100,6 +1209,7 @@ class RoomManager:
 
             restored = GameState.model_validate_json(turn_row["state_before_json"])
             restored.phase = "PLANNING"
+            restored.pending_rolls = None
             restored.turn_version = current.turn_version + 1
             await self.db.save_room(restored, preserve_epilogue=False)
             await self.db.mark_turn_rolled_back(int(turn_row["id"]))
@@ -1111,6 +1221,7 @@ class RoomManager:
         self, room_code: str
     ) -> tuple[GameState, EpilogueOutput]:
         code = _normalize_code(room_code)
+        await self.cancel_countdown(code, broadcast=False)
         async with self._get_lock(code):
             state, _ = await self._require_room(code)
             if state.phase == "LOBBY":
@@ -1145,7 +1256,6 @@ class RoomManager:
                 id=_next_player_id(state),
                 token=secrets.token_urlsafe(16),
                 is_bot=True,
-                entity_type="human",
                 name=bot_name,
                 age=tmpl["age"],
                 gender=tmpl["gender"],
@@ -1155,7 +1265,6 @@ class RoomManager:
                 hp=100,
                 stress=35,
                 skills=PlayerSkills(**tmpl["skills"]),
-                traits=list(tmpl["traits"]),
                 personal_goal=tmpl["personal_goal"],
                 carried=list(tmpl["carried"]),
             )
@@ -1175,37 +1284,13 @@ class RoomManager:
 
             filled = 0
             for player in state.players:
-                if not player.is_bot or player.status != "active":
+                if not player.is_bot or player.status != "active" or player.is_afk:
                     continue
-                if player.entity_type == "dog":
-                    allies = [
-                        p
-                        for p in state.players
-                        if p.entity_type == "human"
-                        and p.status == "active"
-                        and p.location_id == player.location_id
-                    ]
-                    if allies:
-                        sub = PlayerSubmission(
-                            player_id=player.id,
-                            action_text="Держусь рядом и настороженно принюхиваюсь к воздуху",
-                            dog_sense_mode="buff",
-                            dog_sense_target_id=allies[0].id,
-                            is_ready=True,
-                        )
-                    else:
-                        sub = PlayerSubmission(
-                            player_id=player.id,
-                            action_text="Обнюхиваю периметр и прислушиваюсь к звукам вокруг",
-                            dog_sense_mode="hint",
-                            is_ready=True,
-                        )
-                else:
-                    sub = PlayerSubmission(
-                        player_id=player.id,
-                        action_text=self.rng.choice(_BOT_ACTIONS),
-                        is_ready=True,
-                    )
+                sub = PlayerSubmission(
+                    player_id=player.id,
+                    action_text=self.rng.choice(_BOT_ACTIONS),
+                    is_ready=True,
+                )
                 _upsert_submission(state, sub)
                 filled += 1
 

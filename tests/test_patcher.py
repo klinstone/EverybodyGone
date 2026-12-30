@@ -14,10 +14,11 @@ from backend.models import (
     VehicleOp,
 )
 from backend.patcher import (
-    all_humans_dead,
+    CANON_FACTS_LIMIT,
+    all_players_dead,
     apply_arbiter_output,
     apply_pre_arbiter_tick,
-    spawn_dogs_for_dead_players,
+    strip_turn_prefixes,
 )
 
 
@@ -41,9 +42,9 @@ def _empty_arbiter(**overrides) -> ArbiterOutput:
     return ArbiterOutput(**base)
 
 
-def test_pre_arbiter_consumption_free_water_and_injury_timers() -> None:
+def test_pre_arbiter_consumption_includes_afk_and_tracks_healed_injuries() -> None:
     state = GameState(
-        room_code="PATCH1",
+        room_code="PATCH2",
         locations=[
             Location(
                 id="loc_tap",
@@ -69,106 +70,140 @@ def test_pre_arbiter_consumption_free_water_and_injury_timers() -> None:
                     Injury(id="i2", name="Ушиб", severity="major", hours_remaining=48),
                 ],
             ),
-            Player(id="p2", token="t2", name="Боря", location_id="loc_well"),
-            Player(id="d1", token="td", entity_type="dog", name="x", dog_name="Рекс", location_id="loc_tap"),
+            Player(id="p2", token="t2", name="АФК-Олег", location_id="loc_tap", is_afk=True),
+            Player(id="p3", token="t3", name="Боря", location_id="loc_well"),
         ],
     )
 
-    apply_pre_arbiter_tick(state, step_hours=25)  # ceil(25/24) == 2 days
+    healed: dict[str, list[str]] = {}
+    apply_pre_arbiter_tick(state, step_hours=25, healed_out=healed)  # ceil(25/24) == 2 days
     loc_tap = next(l for l in state.locations if l.id == "loc_tap")
     loc_well = next(l for l in state.locations if l.id == "loc_well")
-    p1 = next(p for p in state.players if p.id == "p1")
 
-    # Dog does NOT consume food or water
-    assert loc_tap.resources.food_rations == 8
-    assert loc_tap.resources.water_rations == 8
-    # Well provides free water
+    # Both active players (including AFK p2) consume rations
+    assert loc_tap.resources.food_rations == 6
+    assert loc_tap.resources.water_rations == 6
+    # Well water is free
     assert loc_well.resources.food_rations == 8
     assert loc_well.resources.water_rations == 5
-    # Injury timer ticked: minor expired, major has 23h left
-    assert [i.id for i in p1.injuries] == ["i2"]
-    assert p1.injuries[0].hours_remaining == 23
+    # Healed injury recorded
+    assert healed == {"p1": ["Царапина"]}
 
 
-def test_dog_immortality_and_animal_guards() -> None:
+def test_drop_carried_overflow_delta_clear_features_and_stash_dedup() -> None:
     state = GameState(
-        room_code="DOG01",
-        locations=[Location(id="loc_1", name="Двор")],
-        players=[
-            Player(id="d1", token="td", entity_type="dog", name="x", dog_name="Рекс", location_id="loc_1")
+        room_code="INV02",
+        locations=[
+            Location(
+                id="loc_1",
+                name="Стартовая квартира",
+                features=["Старое окно", "Дверь"],
+                stash=["Фонарик", "Старая верёвка"],
+            ),
+            Location(id="loc_2", name="Соседний дом", features=["Погреб"]),
         ],
-    )
-    out = _empty_arbiter(
-        player_ops=[
-            PlayerOp(
-                player_id="d1",
-                hp_delta=-999,
-                set_status="dead",
-                add_injury_name="Перелом",
-                add_injury_severity="critical",
-                add_injury_hours=100,
-                skill_up="survival",
-                add_carried=["Топор"],
-            )
-        ]
-    )
-    report = apply_arbiter_output(state, out, step_hours=168)
-    dog = state.players[0]
-    assert dog.status == "active"
-    assert dog.hp == 100  # SPEC.md §6.2: hp_delta < 0 is ignored completely for dogs
-    assert dog.injuries == []
-    assert dog.skills.survival == 0
-    assert dog.carried == []
-    assert report.newly_dead_player_ids == []
-    assert len(report.warnings) >= 5
-
-
-def test_carried_limit_overflow_and_fuzzy_removal() -> None:
-    state = GameState(
-        room_code="INV01",
-        locations=[Location(id="loc_1", name="База", stash=["Старая верёвка"])],
         players=[
             Player(
                 id="p1",
                 token="t1",
                 name="Дима",
                 location_id="loc_1",
-                carried=["Аптечка автомобильная", "Нож", "Фонарик", "Карта", "Спички"],
+                hp=90,
+                stress=40,
+                carried=["Аптечка автомобильная", "Нож", "Фонарик", "Карта", "Спички", "Термос"],
             )
         ],
     )
+
     out = _empty_arbiter(
+        location_ops=[
+            LocationOp(
+                location_id="loc_1",
+                clear_features=True,
+                add_features=["Сгорело", "сгорело"],
+                add_stash=["фонарик", "Лом", "лом"],
+                remove_stash=["верёвка"],
+            )
+        ],
         player_ops=[
             PlayerOp(
                 player_id="p1",
+                hp_delta=-10,
+                stress_delta=5,
                 remove_carried=["аптечка"],
-                add_carried=["Бинты", "Консервы", "Радио", "Термос"],
+                drop_carried=["термос"],
+                add_carried=["Бинты", "Консервы", "Радио"],
+                add_injury_name="Порез",
+                add_injury_severity="minor",
+                add_injury_hours=24,
             )
         ],
-        location_ops=[
-            LocationOp(location_id="loc_1", remove_stash=["верёвка"])
-        ],
     )
-    report = apply_arbiter_output(state, out, step_hours=12)
+    report = apply_arbiter_output(state, out, step_hours=12, pre_healed_injuries={"p1": ["Ушиб"]})
     p1 = state.players[0]
     loc = state.locations[0]
 
-    assert "Аптечка автомобильная" not in p1.carried
-    assert len(p1.carried) == 6
+    # clear_features + deduplicated add_features & add_stash
+    assert loc.features == ["Сгорело"]
+    assert "Старая верёвка" not in loc.stash
+    # 'фонарик' deduped, 'лом' deduped, 'Термос' moved via drop_carried, 'Радио' overflowed!
+    assert loc.stash == ["Фонарик", "Лом", "Термос", "Радио"]
+
+    # carried stays at 6/6
     assert p1.carried == ["Нож", "Фонарик", "Карта", "Спички", "Бинты", "Консервы"]
-    assert loc.stash == ["Радио", "Термос"]
+
+    # PlayerTurnDelta accurately captures every change including items_overflowed with location name
+    delta = state.last_player_deltas["p1"]
+    assert delta.hp_delta == -10
+    assert delta.hp_after == 80
+    assert delta.stress_delta == 5
+    assert delta.stress_after == 45
+    assert delta.items_removed == ["Аптечка автомобильная"]
+    assert delta.items_dropped == ["Термос"]
+    assert delta.items_added == ["Бинты", "Консервы"]
+    assert delta.items_overflowed == ["Радио (оставлен в: Стартовая квартира)"]
+    assert delta.injuries_added == ["Порез"]
+    assert delta.injuries_healed == ["Ушиб"]
     assert any("carried limit" in w for w in report.warnings)
 
 
-def test_skill_up_blocked_under_168h_and_capped_at_plus_one() -> None:
+def test_canon_facts_fifo_limit_35_and_prefix_dedup() -> None:
+    assert CANON_FACTS_LIMIT == 35
     state = GameState(
-        room_code="SKILL1",
+        room_code="FIFO1",
+        turn=12,
+        canon_facts=[f"Факт {i}" for i in range(1, 36)],
+        locations=[Location(id="loc_1", name="База")],
+        players=[Player(id="p1", token="t1", name="Олег", location_id="loc_1")],
+    )
+    out = _empty_arbiter(
+        add_canon_facts=["Новый факт 36", "Новый факт 37"],
+        chronicle_public_entry="[Ход 12] [Ход 12] Тихая ночь.",
+        secret_log_entries=["[Ход 11] [Ход 12] Тайный шаг."],
+    )
+    apply_arbiter_output(state, out, step_hours=4)
+
+    # FIFO: oldest two evicted, newest two appended, total == 35
+    assert len(state.canon_facts) == 35
+    assert "Факт 1" not in state.canon_facts
+    assert "Факт 2" not in state.canon_facts
+    assert state.canon_facts[0] == "Факт 3"
+    assert state.canon_facts[-2:] == ["Новый факт 36", "Новый факт 37"]
+
+    # Turn prefix stripped before adding single [Ход 12]
+    assert strip_turn_prefixes("[Ход 12] [Ход 12] Текст") == "Текст"
+    assert state.chronicle_recent == ["[Ход 12] Тихая ночь."]
+    assert state.secret_log == ["[Ход 12] Тайный шаг."]
+
+
+def test_skill_up_blocked_under_168h_and_isolated_ops_and_permanent_death() -> None:
+    state = GameState(
+        room_code="SKILL2",
         locations=[Location(id="loc_1", name="База")],
         players=[
             Player(id="p1", token="t1", name="Катя", location_id="loc_1", skills=PlayerSkills(medicine=1))
         ],
     )
-    # Short turn (167h < 168h): strictly blocked!
     apply_arbiter_output(
         state,
         _empty_arbiter(player_ops=[PlayerOp(player_id="p1", skill_up="medicine")]),
@@ -176,7 +211,6 @@ def test_skill_up_blocked_under_168h_and_capped_at_plus_one() -> None:
     )
     assert state.players[0].skills.medicine == 1
 
-    # Long turn (168h) with duplicate skill_up ops: ONLY +1 allowed!
     apply_arbiter_output(
         state,
         _empty_arbiter(
@@ -188,31 +222,23 @@ def test_skill_up_blocked_under_168h_and_capped_at_plus_one() -> None:
         step_hours=168,
     )
     assert state.players[0].skills.medicine == 2
+    assert state.last_player_deltas["p1"].skills_upgraded == ["medicine"]
 
-
-def test_isolated_ops_and_dead_to_dog_lifecycle() -> None:
-    state = GameState(
-        room_code="ISO01",
-        locations=[Location(id="loc_1", name="Квартира")],
-        players=[Player(id="p1", token="t1", name="Олег", location_id="loc_1")],
+    # Isolated bad ops + permanent death
+    report = apply_arbiter_output(
+        state,
+        _empty_arbiter(
+            location_ops=[LocationOp(location_id="loc_missing", food_delta=10)],
+            vehicle_ops=[VehicleOp(vehicle_id="veh_missing", fuel_pct=10)],
+            threat_ops=[ThreatOp(action="resolve", threat_id="thr_missing")],
+            player_ops=[
+                PlayerOp(player_id="p_missing", hp_delta=-10),
+                PlayerOp(player_id="p1", hp_delta=-100, set_status="dead"),
+            ],
+        ),
+        step_hours=4,
     )
-    out = _empty_arbiter(
-        location_ops=[LocationOp(location_id="loc_missing", food_delta=10)],
-        vehicle_ops=[VehicleOp(vehicle_id="veh_missing", fuel_pct=10)],
-        threat_ops=[ThreatOp(action="resolve", threat_id="thr_missing")],
-        player_ops=[
-            PlayerOp(player_id="p_missing", hp_delta=-10),
-            PlayerOp(player_id="p1", hp_delta=-100, set_status="dead"),
-        ],
-    )
-    report = apply_arbiter_output(state, out, step_hours=4)
     assert report.skipped_ops == 4
     assert report.applied_ops == 1
     assert state.players[0].status == "dead"
-    assert all_humans_dead(state) is True
-
-    converted = spawn_dogs_for_dead_players(state)
-    assert converted == ["p1"]
-    assert state.players[0].entity_type == "dog"
-    assert state.players[0].status == "active"
-    assert state.players[0].former_human_name == "Олег"
+    assert all_players_dead(state) is True
