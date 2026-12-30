@@ -1,0 +1,50 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    background-color: #0b0e12;
+    color: #eef2f6;
+    min-height: 100%;
+  }
+
+  input,
+  select,
+  textarea {
+    @apply bg-void border border-edge rounded-xl px-3.5 py-2.5 text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-amberlamp/80 focus:ring-1 focus:ring-amberlamp/40 transition;
+  }
+}
+
+.card {
+  @apply bg-surface border border-edge rounded-2xl;
+}
+
+.panel {
+  @apply bg-panel border border-edge rounded-xl;
+}
+
+.btn {
+  @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-medium transition active:scale-[0.98] disabled:opacity-45 disabled:pointer-events-none min-h-[44px];
+}
+
+.btn-primary {
+  @apply btn bg-amberlamp text-slate-950 hover:bg-amber-400 font-semibold;
+}
+
+.btn-secondary {
+  @apply btn bg-panel border border-edge text-slate-100 hover:bg-slate-800 hover:border-slate-600;
+}
+
+.btn-danger {
+  @apply btn bg-crimson/15 border border-crimson/40 text-rose-200 hover:bg-crimson/25;
+}
+
+.btn-success {
+  @apply btn bg-signal/20 border border-signal/50 text-emerald-200 hover:bg-signal/30;
+}
+
+.badge {
+  @apply inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium border;
+}
