@@ -116,7 +116,16 @@ def test_drop_carried_overflow_delta_clear_features_and_stash_dedup() -> None:
                 location_id="loc_1",
                 hp=90,
                 stress=40,
-                carried=["Аптечка автомобильная", "Нож", "Фонарик", "Карта", "Спички", "Термос"],
+                carried=[
+                    "Аптечка автомобильная",
+                    "Нож",
+                    "Фонарик",
+                    "Карта",
+                    "Спички",
+                    "Термос",
+                    "Веревка",
+                    "Фляга",
+                ],
             )
         ],
     )
@@ -155,8 +164,8 @@ def test_drop_carried_overflow_delta_clear_features_and_stash_dedup() -> None:
     # 'фонарик' deduped, 'лом' deduped, 'Термос' moved via drop_carried, 'Радио' overflowed!
     assert loc.stash == ["Фонарик", "Лом", "Термос", "Радио"]
 
-    # carried stays at 6/6
-    assert p1.carried == ["Нож", "Фонарик", "Карта", "Спички", "Бинты", "Консервы"]
+    # carried stays at 8/8
+    assert p1.carried == ["Нож", "Фонарик", "Карта", "Спички", "Веревка", "Фляга", "Бинты", "Консервы"]
 
     # PlayerTurnDelta accurately captures every change including items_overflowed with location name
     delta = state.last_player_deltas["p1"]

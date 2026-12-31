@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -8,6 +8,7 @@ import {
   Heart,
   Loader2,
   Lock,
+  MapPin,
   Plus,
   Send,
   Shield,
@@ -35,8 +36,11 @@ import {
   EVENT_TONE_LABEL,
   formatInfraValue,
   PHASE_LABEL,
+  RESOURCE_LEVEL_CLASS,
+  RESOURCE_LEVEL_LABEL,
   SKILL_KEYS,
   SKILL_LABELS,
+  SOURCE_LABEL,
   stepHoursLabel,
 } from '../labels';
 import type {
@@ -53,6 +57,7 @@ import { useRoomSocket } from '../useRoomSocket';
 
 const STORAGE_ROOM = 'ew_play_room';
 const STORAGE_TOKEN = 'ew_play_token';
+const REVEAL_BEAT_MS = 1200;
 
 interface DraftData {
   action_text: string;
@@ -102,7 +107,7 @@ function TurnDeltaCard({ delta }: { delta: PlayerTurnDelta }) {
         <div className="rounded-2xl border-2 border-amberlamp/70 bg-amberlamp/15 p-3.5 text-sm text-amber-100 flex items-start gap-2.5">
           <AlertTriangle className="h-5 w-5 text-amberlamp shrink-0 mt-0.5" />
           <div className="space-y-1">
-            <div className="font-semibold">Инвентарь полон (6/6)</div>
+            <div className="font-semibold">Сумка переполнена (8/8)</div>
             <ul className="list-disc pl-4 space-y-0.5 text-xs sm:text-sm">
               {delta.items_overflowed.map((item, idx) => (
                 <li key={idx}>Предмет {item}</li>
@@ -202,10 +207,27 @@ export function PlayPage() {
   const [state, setState] = useState<PlayerStateView | null>(null);
   const [livePublicRoll, setLivePublicRoll] = useState<RollResult | null>(null);
   const [liveSecretRoll, setLiveSecretRoll] = useState<RollResult | null>(null);
+  const [revealingPublicRoll, setRevealingPublicRoll] = useState<RollResult | null>(null);
+  const [revealingSecretRoll, setRevealingSecretRoll] = useState<RollResult | null>(null);
+  const [isRevealing, setIsRevealing] = useState(false);
   const [countdownEndsAt, setCountdownEndsAt] = useState<number | null>(null);
   const [countdownRemaining, setCountdownRemaining] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const wasResolvingRef = useRef(false);
+  const revealTimerRef = useRef<number | null>(null);
+
+  const clearRevealTimer = useCallback(() => {
+    if (revealTimerRef.current !== null) {
+      window.clearTimeout(revealTimerRef.current);
+      revealTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => clearRevealTimer();
+  }, [clearRevealTimer]);
 
   // Join / profile fields (gender starts strictly null!)
   const [name, setName] = useState('');
@@ -264,6 +286,11 @@ export function PlayPage() {
       .then((data) => {
         setState(data);
         hydrateFromState(data);
+        if (data.phase === 'RESOLVING') {
+          wasResolvingRef.current = true;
+          setLivePublicRoll(data.my_public_roll);
+          setLiveSecretRoll(data.my_secret_roll);
+        }
       })
       .catch((err) => {
         setError(err instanceof Error ? err.message : 'Не удалось восстановить сессию');
@@ -292,26 +319,61 @@ export function PlayPage() {
     }
   };
 
-  const handleWsState = useCallback((next: PlayerStateView) => {
-    setState((prev) => {
-      if (prev && prev.phase === 'REVIEW' && next.phase === 'PLANNING') {
-        setDraft(DEFAULT_DRAFT);
-        setSecretOpen(false);
+  const handleWsState = useCallback(
+    (next: PlayerStateView) => {
+      if (next.phase === 'RESOLVING') {
+        wasResolvingRef.current = true;
+        clearRevealTimer();
+        setIsRevealing(false);
+        setRevealingPublicRoll(null);
+        setRevealingSecretRoll(null);
+        if (next.my_public_roll) setLivePublicRoll(next.my_public_roll);
+        if (next.my_secret_roll) setLiveSecretRoll(next.my_secret_roll);
+      } else if (
+        (next.phase === 'REVIEW' || next.phase === 'EPILOGUE') &&
+        wasResolvingRef.current
+      ) {
+        wasResolvingRef.current = false;
+        clearRevealTimer();
+        const hasRoll = Boolean(next.my_public_roll || next.my_secret_roll);
+        if (hasRoll) {
+          setRevealingPublicRoll(next.my_public_roll);
+          setRevealingSecretRoll(next.my_secret_roll);
+          setIsRevealing(true);
+          revealTimerRef.current = window.setTimeout(() => {
+            setIsRevealing(false);
+            setRevealingPublicRoll(null);
+            setRevealingSecretRoll(null);
+            revealTimerRef.current = null;
+          }, REVEAL_BEAT_MS);
+        }
         setLivePublicRoll(null);
         setLiveSecretRoll(null);
-        setEditingSquadId(null);
+      } else {
+        wasResolvingRef.current = false;
+        clearRevealTimer();
+        setIsRevealing(false);
+        setRevealingPublicRoll(null);
+        setRevealingSecretRoll(null);
+        setLivePublicRoll(null);
+        setLiveSecretRoll(null);
       }
-      return next;
-    });
-    if (next.phase !== 'PLANNING') {
-      setCountdownEndsAt(null);
-    }
-    if (next.phase !== 'RESOLVING') {
-      setLivePublicRoll(null);
-      setLiveSecretRoll(null);
-    }
-    setError(null);
-  }, []);
+
+      setState((prev) => {
+        if (prev && prev.phase === 'REVIEW' && next.phase === 'PLANNING') {
+          setDraft(DEFAULT_DRAFT);
+          setSecretOpen(false);
+          setEditingSquadId(null);
+        }
+        return next;
+      });
+      if (next.phase !== 'PLANNING') {
+        setCountdownEndsAt(null);
+      }
+      setError(null);
+    },
+    [clearRevealTimer],
+  );
 
   const handleRollsReady = useCallback((ev: RollsReadyEvent) => {
     setLivePublicRoll(ev.my_public_roll ?? null);
@@ -364,7 +426,7 @@ export function PlayPage() {
         age: age ? Number(age) : null,
         gender,
         skills,
-        carried: parseList(carriedInput, 6),
+        carried: parseList(carriedInput, 8),
       });
       setRoomCode(cleanCode);
       setToken(res.player_token);
@@ -391,7 +453,7 @@ export function PlayPage() {
         age: age ? Number(age) : null,
         gender,
         skills,
-        carried: parseList(carriedInput, 6),
+        carried: parseList(carriedInput, 8),
       });
       setState(res.state);
       setEditingLobby(false);
@@ -565,7 +627,7 @@ export function PlayPage() {
             </div>
 
             <label className="block space-y-1 text-sm">
-              <span className="text-mist">Вещи на руках (до 6 через запятую)</span>
+              <span className="text-mist">Вещи в сумке (до 8 через запятую)</span>
               <input
                 value={carriedInput}
                 onChange={(e) => setCarriedInput(e.target.value)}
@@ -594,6 +656,10 @@ export function PlayPage() {
     ? state.squads.find((s) => s.id === state.my_submission.squad_id) || null
     : null;
   const playersMap = new Map(state.players.map((p) => [p.id, p]));
+  const myLocation = state.locations.find((loc) => loc.id === state.me.location_id) || null;
+  const myLocationOccupants = myLocation
+    ? state.players.filter((p) => p.location_id === myLocation.id)
+    : [];
   const hasSubmittedText = Boolean(
     state.my_submission.action_text.trim() || state.my_submission.secret_intent.trim(),
   );
@@ -689,7 +755,7 @@ export function PlayPage() {
         {state.phase === 'LOBBY' && (
           <div className="card p-5 space-y-4">
             <div className="flex items-center justify-between">
-              <h2 className="text-lg font-bold text-slate-50">Ожидаем старт на ТВ</h2>
+              <h2 className="text-lg font-bold text-slate-50">Ожидаем старт на общем экране</h2>
               <button
                 type="button"
                 onClick={() => {
@@ -709,7 +775,7 @@ export function PlayPage() {
                     {state.me.name} ({state.me.gender === 'M' ? 'М' : state.me.gender === 'F' ? 'Ж' : '—'})
                   </div>
                   <div className="text-xs text-slate-300">
-                    Вещи ({state.me.carried.length}/6):{' '}
+                    В сумке ({state.me.carried.length}/8):{' '}
                     {state.me.carried.join(', ') || 'пусто'}
                   </div>
                 </div>
@@ -744,7 +810,7 @@ export function PlayPage() {
                 <input
                   value={carriedInput}
                   onChange={(e) => setCarriedInput(e.target.value)}
-                  placeholder="Вещи (до 6)"
+                  placeholder="Вещи в сумке (до 8)"
                   className="w-full"
                 />
                 <div className="grid grid-cols-2 gap-2">
@@ -1132,37 +1198,52 @@ export function PlayPage() {
             </div>
             <p className="text-sm text-mist">
               {state.me.status === 'dead'
-                ? 'Смерть окончательна — вы можете наблюдать за общей сводкой каждого хода на этом экране и на ТВ.'
+                ? 'Смерть окончательна — вы можете наблюдать за общей сводкой каждого хода на этом и на общем экране.'
                 : 'Нужна помощь союзников или время на восстановление.'}
             </p>
           </div>
         )}
 
-        {/* RESOLVING */}
-        {state.phase === 'RESOLVING' && (
-          <div className="card p-5 space-y-4">
+        {/* RESOLVING or REVEAL BEAT */}
+        {(state.phase === 'RESOLVING' || isRevealing) && (
+          <div className={`card p-5 space-y-4 ${isRevealing ? 'border-amberlamp/50' : ''}`}>
             <div className="flex items-center gap-3">
-              <Loader2 className="h-6 w-6 animate-spin text-amberlamp shrink-0" />
+              {isRevealing ? (
+                <CheckCircle2 className="h-6 w-6 text-amberlamp shrink-0" />
+              ) : (
+                <Loader2 className="h-6 w-6 animate-spin text-amberlamp shrink-0" />
+              )}
               <div>
-                <div className="font-semibold text-slate-50">Расчёт хода…</div>
+                <div className="font-semibold text-slate-50">
+                  {isRevealing ? 'Кубики остановились!' : 'ИИ думает...'}
+                </div>
                 <div className="text-xs text-mist">
-                  Ниже ваши личные броски с полной расшифровкой модификаторов.
+                  {isRevealing ? 'Открываем итоги хода…' : 'А кубик пока кидается...'}
                 </div>
               </div>
             </div>
 
-            {(livePublicRoll || state.my_public_roll) && (
-              <DiceCard roll={(livePublicRoll || state.my_public_roll)!} />
+            {((isRevealing ? revealingPublicRoll : livePublicRoll) || state.my_public_roll) && (
+              <DiceCard
+                roll={(isRevealing ? revealingPublicRoll : livePublicRoll || state.my_public_roll)!}
+                rolling={!isRevealing}
+                justRevealed={isRevealing}
+              />
             )}
 
-            {(liveSecretRoll || state.my_secret_roll) && (
-              <DiceCard roll={(liveSecretRoll || state.my_secret_roll)!} privateBadge />
+            {((isRevealing ? revealingSecretRoll : liveSecretRoll) || state.my_secret_roll) && (
+              <DiceCard
+                roll={(isRevealing ? revealingSecretRoll : liveSecretRoll || state.my_secret_roll)!}
+                privateBadge
+                rolling={!isRevealing}
+                justRevealed={isRevealing}
+              />
             )}
           </div>
         )}
 
         {/* REVIEW */}
-        {state.phase === 'REVIEW' && (
+        {state.phase === 'REVIEW' && !isRevealing && (
           <div className="space-y-4">
             {state.me.status === 'dead' && (
               <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-center text-sm text-rose-200 font-medium">
@@ -1241,7 +1322,7 @@ export function PlayPage() {
         )}
 
         {/* EPILOGUE */}
-        {state.phase === 'EPILOGUE' && state.epilogue && (
+        {state.phase === 'EPILOGUE' && !isRevealing && state.epilogue && (
           <div className="card p-5 space-y-3 border-amberlamp/40">
             <div className="text-xs uppercase tracking-wider text-amberlamp font-semibold">
               Эпилог
@@ -1301,11 +1382,90 @@ export function PlayPage() {
 
           <div className="text-xs text-mist">
             <span className="text-slate-300 font-medium">
-              На руках ({state.me.carried.length}/6):{' '}
+              В сумке ({state.me.carried.length}/8):{' '}
             </span>
             {state.me.carried.length > 0 ? state.me.carried.join(', ') : 'пусто'}
           </div>
         </div>
+
+        {/* Current Location Card (only this player's location + who is there) */}
+        {myLocation && (
+          <div className="card p-4 space-y-2.5">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-mist flex items-center gap-1">
+                  <MapPin className="h-3.5 w-3.5 text-amberlamp shrink-0" />
+                  Твоя локация
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                  <span className="text-sm font-semibold text-slate-50">{myLocation.name}</span>
+                  {myLocation.is_base && (
+                    <span className="badge border-amberlamp/40 bg-amberlamp/15 text-amber-200">
+                      База
+                    </span>
+                  )}
+                </div>
+                {myLocation.distance_note && (
+                  <div className="text-xs text-mist">{myLocation.distance_note}</div>
+                )}
+              </div>
+            </div>
+
+            {myLocationOccupants.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[11px] text-mist">Сейчас здесь:</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {myLocationOccupants.map((occ) => (
+                    <span
+                      key={occ.id}
+                      className={`badge ${
+                        occ.status === 'dead'
+                          ? 'border-slate-700 bg-void/60 text-slate-500 line-through'
+                          : occ.is_afk
+                          ? 'border-slate-500/40 bg-slate-800/70 text-slate-300'
+                          : occ.id === state.me.id
+                          ? 'border-amberlamp/50 bg-amberlamp/15 text-amber-100'
+                          : 'border-sky-400/35 bg-sky-500/10 text-sky-100'
+                      }`}
+                    >
+                      {occ.name}
+                      {occ.status === 'dead'
+                        ? ' (погиб)'
+                        : occ.is_afk
+                        ? ' (AFK)'
+                        : ''}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-1.5">
+              <span className={`badge ${RESOURCE_LEVEL_CLASS[myLocation.food_level]}`}>
+                Еда: {RESOURCE_LEVEL_LABEL[myLocation.food_level]}
+              </span>
+              <span className={`badge ${RESOURCE_LEVEL_CLASS[myLocation.water_level]}`}>
+                Вода: {RESOURCE_LEVEL_LABEL[myLocation.water_level]}
+              </span>
+              <span className={`badge ${RESOURCE_LEVEL_CLASS[myLocation.meds_level]}`}>
+                Мед.: {RESOURCE_LEVEL_LABEL[myLocation.meds_level]}
+              </span>
+            </div>
+
+            <div className="text-xs text-mist space-y-0.5">
+              <div>
+                Тепло: {SOURCE_LABEL[myLocation.heat_source] || myLocation.heat_source} · Вода:{' '}
+                {SOURCE_LABEL[myLocation.water_source] || myLocation.water_source} · Свет:{' '}
+                {SOURCE_LABEL[myLocation.power_source] || myLocation.power_source}
+              </div>
+              {myLocation.stash.length > 0 && (
+                <div className="text-slate-300">
+                  На месте: {myLocation.stash.join(', ')}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </main>
     </div>
   );

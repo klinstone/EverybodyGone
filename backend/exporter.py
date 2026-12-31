@@ -245,8 +245,7 @@ def format_room_summary_text(
     lines.append(
         f"Записей в таблице turns: {len(turns)} "
         f"(успешных: {sum(1 for t in turns if t.get('status') == 'completed')}, "
-        f"упавших: {sum(1 for t in turns if t.get('status') == 'failed')}, "
-        f"откатов: {sum(1 for t in turns if t.get('status') == 'rolled_back')})"
+        f"упавших: {sum(1 for t in turns if t.get('status') == 'failed')})"
     )
     lines.append(
         f"Цель выживания: {target_desc} | Песочница: {final_state.get('sandbox_mode')} | "
@@ -549,7 +548,7 @@ def format_room_summary_text(
         )
         lines.append(f"  Навыки: {_fmt_skills(p.get('skills') or {})}")
         lines.append(f"  Травмы: {p.get('injuries')}")
-        lines.append(f"  На руках ({len(p.get('carried') or [])}/6): {p.get('carried')}")
+        lines.append(f"  В сумке ({len(p.get('carried') or [])}/8): {p.get('carried')}")
 
     lines.append("")
     lines.append("Инфраструктура:")

@@ -108,7 +108,6 @@ class HostActionRequest(_ReqModel):
         "next_turn",
         "force_resolve",
         "retry_resolve",
-        "rollback_turn",
         "toggle_afk",
         "trigger_epilogue",
         "continue_sandbox",
@@ -117,11 +116,6 @@ class HostActionRequest(_ReqModel):
     step_hours: int | None = None
     player_id: str | None = None
     is_afk: bool | None = None
-
-
-class AdminDevRequest(_ReqModel):
-    action: Literal["add_bot", "autofill_bots"]
-    name: str | None = None
 
 
 def _raise_http(exc: RoomError) -> None:
@@ -358,8 +352,6 @@ def create_app(
                 state, _ = await manager.resolve_turn(
                     code, force=True, reuse_pending_rolls=True
                 )
-            elif req.action == "rollback_turn":
-                state = await manager.rollback_turn(code)
             elif req.action == "toggle_afk":
                 if not req.player_id:
                     raise InvalidActionError("player_id is required for toggle_afk")
@@ -385,32 +377,6 @@ def create_app(
     async def epilogue_secrets(code: str):
         try:
             return await manager.get_epilogue_secrets(code)
-        except RoomError as exc:
-            _raise_http(exc)
-
-    # ------------------------------------------------------------------
-    # Admin & solo-testing API (/admin123)
-    # ------------------------------------------------------------------
-
-    @app.get("/api/rooms/{code}/admin")
-    async def admin_state(code: str):
-        try:
-            return await manager.get_state_view(code, role="admin")
-        except RoomError as exc:
-            _raise_http(exc)
-
-    @app.post("/api/rooms/{code}/admin/dev")
-    async def admin_dev(code: str, req: AdminDevRequest):
-        try:
-            if req.action == "add_bot":
-                bot, _ = await manager.add_bot(code, name=req.name)
-                view = await manager.get_state_view(code, role="admin")
-                return {"bot_id": bot.id, "bot_token": bot.token, "admin": view}
-            if req.action == "autofill_bots":
-                filled, _ = await manager.autofill_bots(code)
-                view = await manager.get_state_view(code, role="admin")
-                return {"filled": filled, "admin": view}
-            raise InvalidActionError(f"Unsupported admin dev action: {req.action}")
         except RoomError as exc:
             _raise_http(exc)
 
@@ -443,7 +409,7 @@ def create_app(
                 manager.disconnect_ws(code, conn)
 
     # ------------------------------------------------------------------
-    # Static SPA fallback (/host, /play, /info, /admin123)
+    # Static SPA fallback (/host, /play)
     # ------------------------------------------------------------------
 
     @app.get("/")
@@ -458,17 +424,15 @@ def create_app(
     async def page_play():
         return _serve_spa("/play")
 
-    @app.get("/info")
-    async def page_info():
-        return _serve_spa("/info")
-
-    @app.get("/admin123")
-    async def page_admin():
-        return _serve_spa("/admin123")
-
     @app.get("/{full_path:path}")
     async def page_fallback(full_path: str):
-        if full_path.startswith("api/") or full_path.startswith("ws/"):
+        if (
+            full_path.startswith("api/")
+            or full_path.startswith("ws/")
+            or full_path in ("info", "admin123")
+            or full_path.startswith("info/")
+            or full_path.startswith("admin123/")
+        ):
             raise HTTPException(status_code=404, detail="Not found")
         candidate = STATIC_DIR / full_path
         if STATIC_DIR.is_dir() and candidate.is_file():

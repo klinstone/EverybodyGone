@@ -16,7 +16,7 @@ from backend.models import (
     Vehicle,
 )
 
-CARRIED_LIMIT = 6
+CARRIED_LIMIT = 8
 MIN_SKILL_UP_HOURS = 168  # 1 week
 CANON_FACTS_LIMIT = 35
 CHRONICLE_RECENT_LIMIT = 5

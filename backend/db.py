@@ -254,14 +254,6 @@ class Database:
             )
             await conn.commit()
 
-    async def mark_turn_rolled_back(self, turn_id: int) -> None:
-        async with self._connect() as conn:
-            await conn.execute(
-                "UPDATE turns SET status = 'rolled_back' WHERE id = ?;",
-                (turn_id,),
-            )
-            await conn.commit()
-
     async def get_latest_turn(
         self,
         room_code: str,

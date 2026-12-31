@@ -1,5 +1,4 @@
 import type {
-  AdminStateView,
   EpilogueSecretsResponse,
   Gender,
   HostStateView,
@@ -51,7 +50,7 @@ export async function createRoom(params: {
 
 export async function getRoomState<T>(
   code: string,
-  role: 'host' | 'player' | 'admin',
+  role: 'host' | 'player',
   token?: string | null,
 ): Promise<T> {
   const q = new URLSearchParams({ role });
@@ -188,7 +187,6 @@ export async function hostAction(
       | 'next_turn'
       | 'force_resolve'
       | 'retry_resolve'
-      | 'rollback_turn'
       | 'toggle_afk'
       | 'trigger_epilogue'
       | 'continue_sandbox'
@@ -206,18 +204,4 @@ export async function hostAction(
 
 export async function getEpilogueSecrets(code: string): Promise<EpilogueSecretsResponse> {
   return requestJson(`/api/rooms/${encodeURIComponent(code)}/epilogue/secrets`);
-}
-
-export async function getAdminState(code: string): Promise<AdminStateView> {
-  return requestJson(`/api/rooms/${encodeURIComponent(code)}/admin`);
-}
-
-export async function adminDev(
-  code: string,
-  payload: { action: 'add_bot' | 'autofill_bots'; name?: string },
-): Promise<{ bot_id?: string; bot_token?: string; filled?: number; admin: AdminStateView }> {
-  return requestJson(`/api/rooms/${encodeURIComponent(code)}/admin/dev`, {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
 }

@@ -4,7 +4,7 @@ import type { CountdownStartedEvent, RollsReadyEvent } from './types';
 
 interface Options<T> {
   roomCode: string | null;
-  role: 'host' | 'player' | 'admin';
+  role: 'host' | 'player';
   token?: string | null;
   onState: (data: T) => void;
   onRollsReady?: (rolls: RollsReadyEvent) => void;

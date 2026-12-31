@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -177,6 +178,28 @@ def _assert_host_clean(host_view: dict[str, Any], tokens: list[str], extra_secre
         }
 
 
+def _read_room_and_turns(db_path: Path, room_code: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT state_json FROM rooms WHERE code = ?;", (room_code,)).fetchone()
+        state = json.loads(row["state_json"])
+        turns = [
+            {
+                "id": t["id"],
+                "status": t["status"],
+                "rolls": json.loads(t["rolls_json"]) if t["rolls_json"] else None,
+            }
+            for t in conn.execute(
+                "SELECT id, status, rolls_json FROM turns WHERE room_code = ? ORDER BY id ASC;",
+                (room_code,),
+            ).fetchall()
+        ]
+        return state, turns
+    finally:
+        conn.close()
+
+
 @pytest.mark.asyncio
 async def test_db_wal_two_tables_and_startup_recovery(tmp_path: Path) -> None:
     db_path = tmp_path / "test.db"
@@ -208,7 +231,7 @@ async def test_db_wal_two_tables_and_startup_recovery(tmp_path: Path) -> None:
     with TestClient(app) as client:
         view = client.get("/api/rooms/STUCK1/state?role=host").json()
         assert view["phase"] == "PLANNING"
-        turns = client.get("/api/rooms/STUCK1/admin").json()["turns"]
+        _, turns = _read_room_and_turns(db_path, "STUCK1")
         assert turns[0]["status"] == "failed"
 
 
@@ -262,7 +285,7 @@ def test_squads_edit_kick_limits_pending_rolls_retry_and_epilogue(tmp_path: Path
             json={
                 "name": "Алексей",
                 "gender": "M",
-                "carried": ["A", "B", "C", "D", "E", "F"],
+                "carried": ["A", "B", "C", "D", "E", "F", "G", "H"],
             },
         ).json()
         j2 = client.post(f"/api/rooms/{code}/join", json={"name": "Марина", "gender": "F"}).json()
@@ -324,11 +347,11 @@ def test_squads_edit_kick_limits_pending_rolls_retry_and_epilogue(tmp_path: Path
         # First resolve fails (simulated timeout) -> pending_rolls MUST be saved!
         fail_resp = client.post(f"/api/rooms/{code}/host/action", json={"action": "force_resolve"})
         assert fail_resp.status_code == 502
-        admin_after_fail = client.get(f"/api/rooms/{code}/admin").json()
-        saved_pending = admin_after_fail["state"]["pending_rolls"]
+        state_after_fail, turns_after_fail = _read_room_and_turns(db_path, code)
+        saved_pending = state_after_fail["pending_rolls"]
         assert saved_pending is not None
-        assert admin_after_fail["turns"][-1]["status"] == "failed"
-        assert admin_after_fail["turns"][-1]["rolls"] is not None
+        assert turns_after_fail[-1]["status"] == "failed"
+        assert turns_after_fail[-1]["rolls"] is not None
 
         # retry_resolve reuses the EXACT SAME pending_rolls without re-rolling!
         retry_resp = client.post(f"/api/rooms/{code}/host/action", json={"action": "retry_resolve"})
@@ -338,8 +361,8 @@ def test_squads_edit_kick_limits_pending_rolls_retry_and_epilogue(tmp_path: Path
         assert rev1["has_pending_rolls"] is False
         _assert_host_clean(rev1, [tok1, tok2], ["SECRET_INTENT_1", "SECRET_LOG_ENTRY_1", "NOTE_FOR_P1_1"])
 
-        admin_after_retry = client.get(f"/api/rooms/{code}/admin").json()
-        assert admin_after_retry["turns"][-1]["rolls"] == saved_pending
+        state_after_retry, turns_after_retry = _read_room_and_turns(db_path, code)
+        assert turns_after_retry[-1]["rolls"] == saved_pending
 
         # Player view has full roll (with natural_roll & modifiers) + my_turn_delta with items_overflowed!
         p1_view = client.get(f"/api/rooms/{code}/state?role=player&token={tok1}").json()
@@ -354,7 +377,7 @@ def test_squads_edit_kick_limits_pending_rolls_retry_and_epilogue(tmp_path: Path
         assert "last_infra_changes" in p1_view
 
         # Auto-saved text log created in tmp_path/logs/<log_filename>
-        log_filename = admin_after_retry["state"]["log_filename"]
+        log_filename = state_after_retry["log_filename"]
         assert log_filename.endswith(f"_{code}.txt")
         log_path = tmp_path / "logs" / log_filename
         assert log_path.is_file()
@@ -365,9 +388,9 @@ def test_squads_edit_kick_limits_pending_rolls_retry_and_epilogue(tmp_path: Path
 
         # Prefix dedup applied
         assert rev1["chronicle_recent"] == ["[Ход 1] Публичная запись хода 1."]
-        assert admin_after_retry["state"]["secret_log"] == ["[Ход 1] SECRET_LOG_ENTRY_1"]
+        assert state_after_retry["secret_log"] == ["[Ход 1] SECRET_LOG_ENTRY_1"]
 
-        # Turn 2: all die -> automatic EPILOGUE (all_dead, cannot continue sandbox)
+        # Turn 2: all die -> automatic EPILOGUE (all_dead, cannot continue sandbox, cannot re-trigger epilogue!)
         client.post(f"/api/rooms/{code}/host/action", json={"action": "next_turn"})
         client.post(f"/api/rooms/{code}/submit", json={"token": tok1, "action_text": "Выхожу", "is_ready": True, "auto_resolve": False})
         client.post(f"/api/rooms/{code}/submit", json={"token": tok2, "action_text": "Выхожу", "is_ready": True, "auto_resolve": False})
@@ -377,6 +400,9 @@ def test_squads_edit_kick_limits_pending_rolls_retry_and_epilogue(tmp_path: Path
         assert ep["can_continue_sandbox"] is False
         assert ep["epilogue"] is not None
         assert client.get(f"/api/rooms/{code}/epilogue/secrets").status_code == 200
+        # Cannot re-generate epilogue once already produced
+        re_ep = client.post(f"/api/rooms/{code}/host/action", json={"action": "trigger_epilogue"})
+        assert re_ep.status_code == 409
         # continue_sandbox rejected on all_dead
         bad_sb = client.post(f"/api/rooms/{code}/host/action", json={"action": "continue_sandbox"})
         assert bad_sb.status_code == 409
@@ -542,3 +568,29 @@ def test_goal_reached_sandbox_manual_epilogue_and_leave_auto_afk(tmp_path: Path)
         assert manual_ep["epilogue_reason"] == "manual"
         assert manual_ep["can_continue_sandbox"] is False
         assert client.post(f"/api/rooms/{code}/host/action", json={"action": "continue_sandbox"}).status_code == 409
+        assert client.post(f"/api/rooms/{code}/host/action", json={"action": "trigger_epilogue"}).status_code == 409
+
+
+def test_removed_routes_rollback_and_no_10_player_cap(tmp_path: Path) -> None:
+    db_path = tmp_path / "removed.db"
+    app = create_app(db_path=db_path, llm_client=_ScriptedLLM())
+
+    with TestClient(app) as client:
+        code = client.post("/api/rooms", json={}).json()["room_code"]
+
+        # Removed pages & APIs return 404
+        assert client.get("/info").status_code == 404
+        assert client.get("/admin123").status_code == 404
+        assert client.get(f"/api/rooms/{code}/admin").status_code == 404
+        assert client.post(f"/api/rooms/{code}/admin/dev", json={"action": "add_bot"}).status_code in (404, 405)
+        # admin role query param rejected
+        assert client.get(f"/api/rooms/{code}/state?role=admin").status_code == 422
+        # rollback_turn rejected
+        assert client.post(f"/api/rooms/{code}/host/action", json={"action": "rollback_turn"}).status_code == 422
+
+        # More than 10 players (e.g. 12) can join without error
+        for i in range(1, 13):
+            resp = client.post(f"/api/rooms/{code}/join", json={"name": f"Игрок {i}", "gender": "M"})
+            assert resp.status_code == 200
+        host_view = client.get(f"/api/rooms/{code}/state?role=host").json()
+        assert len(host_view["players"]) == 12

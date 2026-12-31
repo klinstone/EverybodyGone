@@ -1,8 +1,6 @@
-import { BookOpen, Monitor, Smartphone } from 'lucide-react';
+import { Monitor, Smartphone } from 'lucide-react';
 import { HeaderBar } from './components/HeaderBar';
-import { AdminPage } from './pages/AdminPage';
 import { HostPage } from './pages/HostPage';
-import { InfoPage } from './pages/InfoPage';
 import { PlayPage } from './pages/PlayPage';
 
 function LandingPage() {
@@ -11,15 +9,12 @@ function LandingPage() {
       <HeaderBar />
       <main className="mx-auto flex-1 max-w-4xl px-4 py-14 flex flex-col justify-center space-y-10">
         <div className="space-y-4">
-          <div className="badge border-amberlamp/40 bg-amberlamp/10 text-amber-200">
-            Выживание для компании 1–10 человек
-          </div>
           <h1 className="text-4xl sm:text-6xl font-extrabold tracking-tight text-slate-50">
             Пустой мир
           </h1>
           <p className="text-lg text-mist max-w-2xl leading-relaxed">
-            В один миг исчезли все люди на Земле, кроме вашей компании. Откройте общий экран на ТВ
-            и подключитесь со смартфонов.
+            В один миг исчезли все люди на Земле, кроме вашей компании. Откройте общий экран и
+            подключитесь со смартфонов.
           </p>
         </div>
 
@@ -50,20 +45,6 @@ function LandingPage() {
               Анкета, отряды, секретные действия и броски, итоги хода и карточка персонажа.
             </p>
           </a>
-
-          <a
-            href="/info"
-            className="card p-5 hover:border-slate-500 transition flex items-start gap-3 sm:col-span-2"
-          >
-            <BookOpen className="h-5 w-5 text-mist mt-0.5 shrink-0" />
-            <div>
-              <div className="font-semibold text-slate-100">Справка (/info)</div>
-              <div className="text-xs text-mist mt-0.5">
-                Канон мира, отряды (+3/−3), секретные действия, шкала d100, AFK, лимит 6 предметов
-                и 6 систем инфраструктуры.
-              </div>
-            </div>
-          </a>
         </div>
       </main>
     </div>
@@ -74,7 +55,5 @@ export function App() {
   const path = window.location.pathname.replace(/\/+$/, '') || '/';
   if (path === '/host') return <HostPage />;
   if (path === '/play') return <PlayPage />;
-  if (path === '/info') return <InfoPage />;
-  if (path === '/admin123') return <AdminPage />;
   return <LandingPage />;
 }

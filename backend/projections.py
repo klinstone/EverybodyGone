@@ -144,7 +144,7 @@ def host_projection(
     state: GameState,
     epilogue: EpilogueOutput | None = None,
 ) -> dict[str, Any]:
-    """Shared TV (/host) projection.
+    """Shared screen (/host) projection.
 
     Strictly omits: player.token, secret_log, secrets_revealed, secret_intent,
     last_secret_rolls, last_player_notes, natural_roll/modifiers,
@@ -198,17 +198,3 @@ def player_projection(
     payload["my_private_note"] = state.last_player_notes.get(player_id)
     payload["my_turn_delta"] = my_turn_delta.model_dump() if my_turn_delta else None
     return payload
-
-
-def admin_projection(
-    state: GameState,
-    turns: list[dict[str, Any]],
-    epilogue: EpilogueOutput | None = None,
-) -> dict[str, Any]:
-    """Full raw debug projection for /admin123 (exact resources, tokens, secret_log, turns)."""
-    return {
-        "role_view": "admin",
-        "state": state.model_dump(),
-        "epilogue": epilogue.model_dump() if epilogue else None,
-        "turns": turns,
-    }

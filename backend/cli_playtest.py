@@ -206,7 +206,7 @@ class MockLLMClient:
                         stress_delta=-5,
                         skill_up="mechanics",  # blocked: 12h < 168h
                         drop_carried=["Ключи от машины"],
-                        add_carried=["Свечи", "Изолента", "Нож", "Консервы", "Пауэрбанк"],
+                        add_carried=["Свечи", "Изолента", "Нож", "Консервы", "Пауэрбанк", "Верёвка", "Спички"],
                     ),
                     PlayerOp(
                         player_id="p2",
@@ -568,7 +568,7 @@ def _print_turn_summary(res: Any) -> None:
         overflow = delta.items_overflowed if delta else []
         print(
             f"  [{p.id}] {p.name}: status={p.status}, hp={p.hp}, stress={p.stress}, "
-            f"carried={len(p.carried)}/6, overflow={overflow}, "
+            f"carried={len(p.carried)}/8, overflow={overflow}, "
             f"mech={p.skills.mechanics}, med={p.skills.medicine}"
         )
 

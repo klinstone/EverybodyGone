@@ -42,7 +42,6 @@ from backend.models import (
 from backend.patcher import CARRIED_LIMIT, all_players_dead
 from backend.pipeline import run_epilogue, run_turn
 from backend.projections import (
-    admin_projection,
     host_projection,
     host_public_roll,
     player_projection,
@@ -57,44 +56,6 @@ SECRET_INTENT_MAX_LEN = 300
 DEFAULT_COUNTDOWN_SECONDS = 5.0
 
 logger = logging.getLogger(__name__)
-
-_BOT_TEMPLATES: tuple[dict[str, Any], ...] = (
-    {
-        "name": "Сергей",
-        "age": 31,
-        "gender": "M",
-        "skills": {"driving": 2, "mechanics": 2, "survival": 1},
-        "carried": ["Ключи", "Фонарик", "Мультитул"],
-    },
-    {
-        "name": "Ольга",
-        "age": 28,
-        "gender": "F",
-        "skills": {"medicine": 2, "crafting": 1, "survival": 1},
-        "carried": ["Аптечка", "Блокнот", "Бутылка воды"],
-    },
-    {
-        "name": "Дмитрий",
-        "age": 34,
-        "gender": "M",
-        "skills": {"electronics": 2, "mechanics": 1, "driving": 1},
-        "carried": ["Пауэрбанк", "Отвёртка", "Изолента"],
-    },
-    {
-        "name": "Елена",
-        "age": 26,
-        "gender": "F",
-        "skills": {"survival": 2, "crafting": 2, "medicine": 1},
-        "carried": ["Термос", "Нож", "Спички"],
-    },
-)
-
-_BOT_ACTIONS: tuple[str, ...] = (
-    "Осматриваю соседние помещения и проверяю запасы воды и консервов",
-    "Проверяю окна, замки и припаркованные машины во дворе",
-    "Собираю полезные мелочи, батарейки и тёплые вещи в прихожей",
-    "Занимаюсь укреплением двери и сортировкой инструментов",
-)
 
 
 class RoomError(Exception):
@@ -117,7 +78,7 @@ class ConflictError(RoomError):
     pass
 
 
-RoleType = Literal["host", "player", "admin"]
+RoleType = Literal["host", "player"]
 
 
 @dataclass
@@ -360,7 +321,7 @@ class RoomManager:
         conn = WSConnection(websocket=websocket, role=role, player_id=player_id)
         self._connections.setdefault(code, []).append(conn)
 
-        payload = await self._build_projection_for_conn(code, conn, state, epilogue)
+        payload = await self._build_projection_for_conn(conn, state, epilogue)
         await websocket.send_json({"type": "state_updated", "data": payload})
         return conn
 
@@ -375,16 +336,12 @@ class RoomManager:
 
     async def _build_projection_for_conn(
         self,
-        room_code: str,
         conn: WSConnection,
         state: GameState,
         epilogue: EpilogueOutput | None,
     ) -> dict[str, Any]:
         if conn.role == "host":
             return host_projection(state, epilogue=epilogue)
-        if conn.role == "admin":
-            turns = await self.db.list_turns(room_code)
-            return admin_projection(state, turns=turns, epilogue=epilogue)
         if conn.player_id is not None:
             return player_projection(state, conn.player_id, epilogue=epilogue)
         raise UnauthorizedError("Missing player_id for player WebSocket")
@@ -421,18 +378,12 @@ class RoomManager:
             state, epilogue = loaded
 
         host_payload = host_projection(state, epilogue=epilogue)
-        admin_payload: dict[str, Any] | None = None
-        if any(c.role == "admin" for c in conns):
-            turns = await self.db.list_turns(code)
-            admin_payload = admin_projection(state, turns=turns, epilogue=epilogue)
 
         dead: list[WSConnection] = []
         for conn in conns:
             try:
                 if conn.role == "host":
                     data = host_payload
-                elif conn.role == "admin":
-                    data = admin_payload  # type: ignore[assignment]
                 else:
                     if conn.player_id is None or not any(
                         p.id == conn.player_id for p in state.players
@@ -453,7 +404,7 @@ class RoomManager:
         state: GameState,
         rolls: TurnRolls,
     ) -> None:
-        """Send sanitized rolls to host, full own rolls to owner, and all rolls to admin."""
+        """Send sanitized rolls to host and full own rolls to owner."""
         code = _normalize_code(room_code)
         conns = list(self._connections.get(code, []))
         if not conns:
@@ -467,13 +418,6 @@ class RoomManager:
                     payload: dict[str, Any] = {
                         "turn": state.turn,
                         "public_rolls": sanitized_public,
-                    }
-                elif conn.role == "admin":
-                    payload = {
-                        "turn": state.turn,
-                        "public_rolls": [r.model_dump() for r in rolls.public_rolls],
-                        "secret_rolls": {k: v.model_dump() for k, v in rolls.secret_rolls.items()},
-                        "defense_rolls": {k: v.model_dump() for k, v in rolls.defense_rolls.items()},
                     }
                 else:
                     pid = conn.player_id or ""
@@ -513,9 +457,6 @@ class RoomManager:
         state, epilogue = await self._require_room(code)
         if role == "host":
             return host_projection(state, epilogue=epilogue)
-        if role == "admin":
-            turns = await self.db.list_turns(code)
-            return admin_projection(state, turns=turns, epilogue=epilogue)
         player = _find_player_by_token(state, token or "")
         return player_projection(state, player.id, epilogue=epilogue)
 
@@ -649,8 +590,6 @@ class RoomManager:
 
             if state.phase != "LOBBY":
                 raise ConflictError("Cannot join after game has left LOBBY")
-            if len(state.players) >= 10:
-                raise ConflictError("Room is full (max 10 players)")
 
             clean_name = name.strip()
             if not clean_name:
@@ -1286,39 +1225,17 @@ class RoomManager:
         await self.broadcast_state(code, state, None)
         return state
 
-    async def rollback_turn(self, room_code: str) -> GameState:
-        code = _normalize_code(room_code)
-        await self.cancel_countdown(code, broadcast=True)
-        async with self._get_lock(code):
-            current, _ = await self._require_room(code)
-            if current.phase not in ("REVIEW", "EPILOGUE", "PLANNING"):
-                raise ConflictError("Cannot rollback during active RESOLVING")
-
-            turn_row = await self.db.get_latest_turn(
-                code, statuses=("completed", "failed", "resolving")
-            )
-            if turn_row is None:
-                raise ConflictError("No turn snapshot available to rollback")
-
-            restored = GameState.model_validate_json(turn_row["state_before_json"])
-            restored.phase = "PLANNING"
-            restored.pending_rolls = None
-            restored.turn_version = current.turn_version + 1
-            await self.db.save_room(restored, preserve_epilogue=False)
-            await self.db.mark_turn_rolled_back(int(turn_row["id"]))
-
-        await self.broadcast_state(code, restored, None)
-        return restored
-
     async def finish_game_epilogue(
         self, room_code: str
     ) -> tuple[GameState, EpilogueOutput]:
         code = _normalize_code(room_code)
         await self.cancel_countdown(code, broadcast=False)
         async with self._get_lock(code):
-            state, _ = await self._require_room(code)
+            state, existing_epilogue = await self._require_room(code)
             if state.phase == "LOBBY":
                 raise ConflictError("Cannot generate epilogue before game starts")
+            if state.phase == "EPILOGUE" and existing_epilogue is not None:
+                raise ConflictError("Epilogue has already been generated")
             final_state, ep_res = await run_epilogue(state, self._get_llm_client())
             final_state.epilogue_reason = "manual"
             final_state.can_continue_sandbox = False
@@ -1328,69 +1245,3 @@ class RoomManager:
 
         await self.broadcast_state(code, final_state, ep_res.parsed)
         return final_state, ep_res.parsed
-
-    # ------------------------------------------------------------------
-    # Dev helpers (/admin123)
-    # ------------------------------------------------------------------
-
-    async def add_bot(
-        self, room_code: str, *, name: str | None = None
-    ) -> tuple[Player, GameState]:
-        code = _normalize_code(room_code)
-        async with self._get_lock(code):
-            state, epilogue = await self._require_room(code)
-            if state.phase not in ("LOBBY", "PLANNING"):
-                raise ConflictError("Bots can only be added in LOBBY or PLANNING")
-            if len(state.players) >= 10:
-                raise ConflictError("Room is full (max 10 players)")
-
-            idx = len([p for p in state.players if p.is_bot])
-            tmpl = _BOT_TEMPLATES[idx % len(_BOT_TEMPLATES)]
-            bot_name = (name.strip()[:40] if name and name.strip() else f"{tmpl['name']} (бот)")
-
-            bot = Player(
-                id=_next_player_id(state),
-                token=secrets.token_urlsafe(16),
-                is_bot=True,
-                name=bot_name,
-                age=tmpl["age"],
-                gender=tmpl["gender"],
-                status="active",
-                is_afk=False,
-                location_id=state.locations[0].id if state.locations else "loc_start",
-                hp=100,
-                stress=35,
-                skills=PlayerSkills(**tmpl["skills"]),
-                carried=list(tmpl["carried"]),
-            )
-            state.players.append(bot)
-            state.turn_version += 1
-            await self.db.save_room(state, epilogue=epilogue)
-
-        await self.broadcast_state(code, state, epilogue)
-        return bot, state
-
-    async def autofill_bots(self, room_code: str) -> tuple[int, GameState]:
-        code = _normalize_code(room_code)
-        async with self._get_lock(code):
-            state, epilogue = await self._require_room(code)
-            if state.phase != "PLANNING":
-                raise ConflictError("Autofill is only available during PLANNING")
-
-            filled = 0
-            for player in state.players:
-                if not player.is_bot or player.status != "active" or player.is_afk:
-                    continue
-                sub = PlayerSubmission(
-                    player_id=player.id,
-                    action_text=self.rng.choice(_BOT_ACTIONS),
-                    is_ready=True,
-                )
-                _upsert_submission(state, sub)
-                filled += 1
-
-            state.turn_version += 1
-            await self.db.save_room(state, epilogue=epilogue)
-
-        await self.broadcast_state(code, state, epilogue)
-        return filled, state
