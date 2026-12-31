@@ -376,7 +376,10 @@ def build_initial_state() -> GameState:
     return GameState(
         room_code="TEST01",
         turn=0,
-        max_turns=15,
+        target_years=0,
+        target_months=0,
+        target_days=10,
+        target_hours=240,
         phase="PLANNING",
         pvp_enabled=True,
         prologue_text=(
@@ -418,7 +421,6 @@ def build_initial_state() -> GameState:
                 gender="M",
                 location_id="loc_start",
                 skills=PlayerSkills(driving=2, mechanics=1, electronics=1),
-                personal_goal="Оборудовать надёжную базу",
                 carried=["Аптечка автомобильная", "Ключи от машины"],
             ),
             Player(

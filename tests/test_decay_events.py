@@ -74,6 +74,15 @@ def test_immediate_vs_background_and_long_term_hazards() -> None:
     assert "wrecked_traffic" not in state.infrastructure.city_hazards
     assert "local_fires" in state.infrastructure.city_hazards
     assert res1.immediate_world_events == []
+    # infra_changes records both changed branch fields and newly added hazard tags
+    ch_fields = {(c.field, c.before, c.after) for c in res1.infra_changes}
+    assert ("grid_power", "online", "unstable") in ch_fields
+    assert ("city_hazards", "", "local_fires") in ch_fields
+
+    # Small step with no state changes -> infra_changes is empty
+    steady_state = _make_state(start_datetime="2026-07-01T02:00", elapsed_hours=4, temperature_c=20)
+    steady_res = advance_time_and_decay(steady_state, step_hours=1, update_weather=False)
+    assert steady_res.infra_changes == []
 
     res2 = advance_time_and_decay(state, step_hours=12, update_weather=False)
     assert state.infrastructure.grid_power == "offline"

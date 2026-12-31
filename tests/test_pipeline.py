@@ -107,13 +107,19 @@ async def test_arbiter_compression_default_squad_text_and_narrator_isolation() -
                 name="Иван",
                 gender="M",
                 location_id="loc_active",
-                personal_goal="PRIVATE_GOAL_ZZZ",
             ),
             Player(
                 id="p2",
                 token="TOP_SECRET_TOKEN_BBB",
                 name="Маша",
                 gender="F",
+                location_id="loc_active",
+            ),
+            Player(
+                id="p3",
+                token="TOP_SECRET_TOKEN_CCC",
+                name="Олег",
+                gender="M",
                 location_id="loc_active",
             ),
         ],
@@ -183,7 +189,24 @@ async def test_arbiter_compression_default_squad_text_and_narrator_isolation() -
         if s["player_id"] == "p2"
     )
     assert p2_sub["action_text"] == DEFAULT_SQUAD_HELP_TEXT
+    assert p2_sub["is_idle"] is False
+    # p3 had no submission at force_resolve -> explicitly flagged idle with no roll
+    p3_sub = next(
+        s for s in res.arbiter_payload["untrusted_player_submissions"]["submissions"]
+        if s["player_id"] == "p3"
+    )
+    assert p3_sub["is_idle"] is True
+    assert p3_sub["is_afk"] is False
+    assert all("p3" not in r.participant_ids for r in res.rolls.public_rolls)
+    # pre_tick_consumed is passed to Arbiter
+    assert len(res.arbiter_payload["turn_context"]["pre_tick_consumed"]) == 1
+    assert "еды: 3" in res.arbiter_payload["turn_context"]["pre_tick_consumed"][0]
     assert "TOP_SECRET_TOKEN_AAA" not in json.dumps(res.arbiter_payload, ensure_ascii=False)
+    # REVIEW transparency fields saved on GameState
+    assert res.state.last_random_event_tone == (
+        res.random_event.tone if res.random_event is not None else None
+    )
+    assert res.state.last_infra_changes == res.decay_result.infra_changes
 
     # 2. Narrator payload checks
     assert "chronicle_public_entry" not in res.narrator_payload
@@ -198,7 +221,6 @@ async def test_arbiter_compression_default_squad_text_and_narrator_isolation() -
         "PRIVATE_FACT_MARKER_333",
         "PRIVATE_NOTE_MARKER_444",
         "TOP_SECRET_TOKEN_AAA",
-        "PRIVATE_GOAL_ZZZ",
         "secret_log",
         "secret_rolls",
         "defense_rolls",
@@ -288,3 +310,54 @@ async def test_openrouter_client_timeout_reasoning_tokens_and_retries() -> None:
     assert result.attempts[-1].reasoning_tokens == 200
     assert result.model_used == "fallback/model"
     assert result.parsed.headline == "Тест"
+
+
+@pytest.mark.asyncio
+async def test_target_hours_auto_epilogue_and_sandbox_suppresses_it() -> None:
+    arbiter_out = ArbiterOutput(
+        reasoning_brief="День прошёл.",
+        player_ops=[],
+        location_ops=[],
+        vehicle_ops=[],
+        threat_ops=[],
+        add_archives=[],
+        add_canon_facts=[],
+        environment=None,
+        facts=[FactItem(text="Тихий день", visibility="public", visible_to_player_ids=["p1"])],
+        player_notes=[],
+        chronicle_public_entry="День прошёл спокойно.",
+        secret_log_entries=[],
+        next_turn_hook_idea="",
+    )
+    narrator_out = NarratorOutput(
+        headline="Спокойные сутки",
+        public_summary="Прошли сутки.",
+        next_turn_hook="Что дальше?",
+    )
+    spy = _SpyLLMClient(arbiter_out, narrator_out)
+
+    state = GameState(
+        room_code="GOAL01",
+        target_years=0,
+        target_months=0,
+        target_days=1,
+        target_hours=24,
+        elapsed_hours=4,
+        locations=[Location(id="loc_1", name="База", resources=ResourcePool(food_rations=10, water_rations=10))],
+        players=[Player(id="p1", token="t1", name="Иван", gender="M", location_id="loc_1")],
+        submissions=[PlayerSubmission(player_id="p1", action_text="Жду сутки", is_ready=True)],
+    )
+    res = await run_turn(state, step_hours=24, llm_client=spy, rng=random.Random(1), update_weather=False)
+    assert res.state.phase == "EPILOGUE"
+    assert res.state.epilogue_reason == "goal_reached"
+    assert res.state.can_continue_sandbox is True
+
+    # In sandbox mode, exceeding target_hours keeps playing in REVIEW
+    res.state.sandbox_mode = True
+    res.state.epilogue_reason = None
+    res.state.can_continue_sandbox = False
+    res.state.phase = "PLANNING"
+    res2 = await run_turn(res.state, step_hours=24, llm_client=spy, rng=random.Random(2), update_weather=False)
+    assert res2.state.phase == "REVIEW"
+    assert res2.state.epilogue_reason is None
+    assert res2.state.can_continue_sandbox is False

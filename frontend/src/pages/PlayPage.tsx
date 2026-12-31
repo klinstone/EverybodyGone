@@ -24,12 +24,21 @@ import {
   joinRoom,
   joinSquad,
   kickFromSquad,
+  leaveRoom,
   submitTurn,
   updateProfile,
 } from '../api';
 import { DiceCard } from '../components/DiceCard';
 import { HeaderBar } from '../components/HeaderBar';
-import { PHASE_LABEL, SKILL_KEYS, SKILL_LABELS, stepHoursLabel } from '../labels';
+import {
+  EVENT_TONE_CLASS,
+  EVENT_TONE_LABEL,
+  formatInfraValue,
+  PHASE_LABEL,
+  SKILL_KEYS,
+  SKILL_LABELS,
+  stepHoursLabel,
+} from '../labels';
 import type {
   CountdownStartedEvent,
   Gender,
@@ -202,10 +211,10 @@ export function PlayPage() {
   const [name, setName] = useState('');
   const [age, setAge] = useState('');
   const [gender, setGender] = useState<Gender | null>(null);
-  const [personalGoal, setPersonalGoal] = useState('');
   const [skills, setSkills] = useState<PlayerSkills>({ ...EMPTY_SKILLS });
   const [carriedInput, setCarriedInput] = useState('');
   const [editingLobby, setEditingLobby] = useState(false);
+  const [showLeaveConfirm, setShowLeaveConfirm] = useState(false);
 
   // Planning draft & UI state
   const [draft, setDraft] = useState<DraftData>(DEFAULT_DRAFT);
@@ -273,7 +282,6 @@ export function PlayPage() {
     setName((prev) => prev || data.me.name);
     setAge((prev) => prev || (data.me.age ? String(data.me.age) : ''));
     if (data.me.gender) setGender(data.me.gender);
-    setPersonalGoal((prev) => prev || data.me.personal_goal || '');
     setCarriedInput((prev) => prev || data.me.carried.join(', '));
     if (data.my_submission.action_text || data.my_submission.secret_intent) {
       setDraft((prev) => ({
@@ -355,7 +363,6 @@ export function PlayPage() {
         name: name.trim(),
         age: age ? Number(age) : null,
         gender,
-        personal_goal: personalGoal.trim() || null,
         skills,
         carried: parseList(carriedInput, 6),
       });
@@ -383,7 +390,6 @@ export function PlayPage() {
         name: name.trim(),
         age: age ? Number(age) : null,
         gender,
-        personal_goal: personalGoal.trim() || null,
         skills,
         carried: parseList(carriedInput, 6),
       });
@@ -416,14 +422,25 @@ export function PlayPage() {
     }
   };
 
-  const handleLogout = () => {
-    if (roomCode && token) {
+  const handleConfirmLeave = async () => {
+    if (!roomCode || !token) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await leaveRoom(roomCode, token);
       localStorage.removeItem(draftKey(roomCode, token));
+      localStorage.removeItem(STORAGE_TOKEN);
+      setShowLeaveConfirm(false);
+      setToken('');
+      setState(null);
+      setDraft(DEFAULT_DRAFT);
+      window.history.replaceState({}, '', roomCode ? `/play?room=${roomCode}` : '/play');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Не удалось выйти из комнаты');
+      setShowLeaveConfirm(false);
+    } finally {
+      setBusy(false);
     }
-    localStorage.removeItem(STORAGE_TOKEN);
-    setToken('');
-    setState(null);
-    window.history.replaceState({}, '', roomCode ? `/play?room=${roomCode}` : '/play');
   };
 
   // ------------------------------------------------------------------
@@ -485,9 +502,7 @@ export function PlayPage() {
             </div>
 
             <div className="space-y-1.5">
-              <div className="text-xs text-mist">
-                Пол (обязательно — для правильного рода в тексте)
-              </div>
+              <div className="text-xs text-mist">Пол</div>
               <div className="grid grid-cols-2 gap-2">
                 {(['M', 'F'] as Gender[]).map((g) => (
                   <button
@@ -508,16 +523,6 @@ export function PlayPage() {
                 <p className="text-[11px] text-amber-300">Выберите М или Ж, чтобы продолжить.</p>
               )}
             </div>
-
-            <label className="block space-y-1 text-sm">
-              <span className="text-mist">Личная цель (необязательно, скрыта от ТВ)</span>
-              <input
-                value={personalGoal}
-                onChange={(e) => setPersonalGoal(e.target.value)}
-                placeholder="Добраться до дачи"
-                className="w-full"
-              />
-            </label>
 
             <div className="space-y-2">
               <div className="text-sm text-mist">Навыки (0–3)</div>
@@ -603,13 +608,44 @@ export function PlayPage() {
         rightSlot={
           <button
             type="button"
-            onClick={handleLogout}
+            onClick={() => setShowLeaveConfirm(true)}
             className="rounded-xl border border-edge bg-panel px-2.5 py-1.5 text-xs text-mist hover:text-slate-100"
           >
             Выйти
           </button>
         }
       />
+
+      {showLeaveConfirm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
+          <div className="card w-full max-w-sm p-5 space-y-4">
+            <h3 className="text-lg font-bold text-slate-50">Выход из игры</h3>
+            <p className="text-sm text-slate-200 leading-relaxed">
+              {state.phase === 'LOBBY'
+                ? 'Вы уверены, что хотите выйти из комнаты?'
+                : 'Вы уверены, что хотите выйти? Персонаж будет помечен как AFK.'}
+            </p>
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setShowLeaveConfirm(false)}
+                className="btn-secondary"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleConfirmLeave()}
+                className="btn-danger"
+              >
+                {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Выйти'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <main className="mx-auto max-w-md px-4 py-5 space-y-4">
         <div className="flex items-center justify-between gap-2 text-xs">
@@ -672,11 +708,6 @@ export function PlayPage() {
                   <div className="font-semibold text-slate-100">
                     {state.me.name} ({state.me.gender === 'M' ? 'М' : state.me.gender === 'F' ? 'Ж' : '—'})
                   </div>
-                  {state.me.personal_goal && (
-                    <div className="text-xs text-amber-200">
-                      Личная цель: {state.me.personal_goal}
-                    </div>
-                  )}
                   <div className="text-xs text-slate-300">
                     Вещи ({state.me.carried.length}/6):{' '}
                     {state.me.carried.join(', ') || 'пусто'}
@@ -710,12 +741,6 @@ export function PlayPage() {
                     </button>
                   ))}
                 </div>
-                <input
-                  value={personalGoal}
-                  onChange={(e) => setPersonalGoal(e.target.value)}
-                  placeholder="Личная цель"
-                  className="w-full"
-                />
                 <input
                   value={carriedInput}
                   onChange={(e) => setCarriedInput(e.target.value)}
@@ -1053,9 +1078,9 @@ export function PlayPage() {
                 {secretOpen && (
                   <div className="px-3.5 pb-3.5 space-y-1.5">
                     <p className="text-[11px] text-mist">
-                      Видно только вам и Арбитру. Даёт{' '}
+                      Видно только вам. Даёт{' '}
                       <strong className="text-rose-300">
-                        {mySquad ? '−3 к общему броску отряда' : '−10 к вашему броску'}
+                        {mySquad ? '−3 к общему броску отряда' : '−10 к броску основного хода'}
                       </strong>
                       .
                     </p>
@@ -1119,7 +1144,7 @@ export function PlayPage() {
             <div className="flex items-center gap-3">
               <Loader2 className="h-6 w-6 animate-spin text-amberlamp shrink-0" />
               <div>
-                <div className="font-semibold text-slate-50">Генерация хода…</div>
+                <div className="font-semibold text-slate-50">Расчёт хода…</div>
                 <div className="text-xs text-mist">
                   Ниже ваши личные броски с полной расшифровкой модификаторов.
                 </div>
@@ -1185,11 +1210,31 @@ export function PlayPage() {
             )}
 
             {state.last_narrative && (
-              <div className="card p-4 space-y-2">
+              <div className="card p-4 space-y-2.5">
+                {state.last_random_event_tone && (
+                  <span className={`badge ${EVENT_TONE_CLASS[state.last_random_event_tone]}`}>
+                    Случайное событие: {EVENT_TONE_LABEL[state.last_random_event_tone]}
+                  </span>
+                )}
                 <h3 className="font-bold text-slate-50">{state.last_narrative.headline}</h3>
                 <p className="text-sm text-slate-300 leading-relaxed">
                   {state.last_narrative.public_summary}
                 </p>
+                {state.last_infra_changes.length > 0 && (
+                  <div className="rounded-xl border border-edge bg-void/70 px-3 py-2 text-xs space-y-1">
+                    <div className="font-semibold text-mist">Изменения мира</div>
+                    <ul className="space-y-0.5 text-slate-200">
+                      {state.last_infra_changes.map((ch, idx) => (
+                        <li key={`${ch.field}-${idx}`}>
+                          <span className="text-mist">{ch.label}:</span>{' '}
+                          {ch.before
+                            ? `${formatInfraValue(ch.field, ch.before)} → ${formatInfraValue(ch.field, ch.after)}`
+                            : formatInfraValue(ch.field, ch.after)}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
               </div>
             )}
           </div>

@@ -38,7 +38,9 @@ export async function getPublicConfig(): Promise<{ public_base_url: string }> {
 export async function createRoom(params: {
   start_datetime: string | null;
   region: string;
-  max_turns: number;
+  target_years: number;
+  target_months: number;
+  target_days: number;
   pvp_enabled: boolean;
 }): Promise<{ room_code: string; state: HostStateView }> {
   return requestJson('/api/rooms', {
@@ -63,7 +65,6 @@ export async function joinRoom(
     name: string;
     age: number | null;
     gender: Gender;
-    personal_goal: string | null;
     skills: PlayerSkills;
     carried: string[];
     existing_token?: string | null;
@@ -82,7 +83,6 @@ export async function updateProfile(
     name?: string;
     age?: number | null;
     gender?: Gender;
-    personal_goal?: string | null;
     skills?: PlayerSkills;
     carried?: string[];
   },
@@ -90,6 +90,16 @@ export async function updateProfile(
   return requestJson(`/api/rooms/${encodeURIComponent(code)}/profile`, {
     method: 'PUT',
     body: JSON.stringify(payload),
+  });
+}
+
+export async function leaveRoom(
+  code: string,
+  token: string,
+): Promise<{ ok: boolean; state: HostStateView }> {
+  return requestJson(`/api/rooms/${encodeURIComponent(code)}/leave`, {
+    method: 'POST',
+    body: JSON.stringify({ token }),
   });
 }
 
@@ -181,6 +191,7 @@ export async function hostAction(
       | 'rollback_turn'
       | 'toggle_afk'
       | 'trigger_epilogue'
+      | 'continue_sandbox'
       | 'set_step_hours';
     step_hours?: number;
     player_id?: string;

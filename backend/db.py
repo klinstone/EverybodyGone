@@ -306,3 +306,13 @@ class Database:
                 }
             )
         return items
+
+    async def list_turns_full(self, room_code: str) -> list[dict[str, Any]]:
+        """Return full turn rows including state_before_json and state_after_json for text logs."""
+        async with self._connect() as conn:
+            async with conn.execute(
+                "SELECT * FROM turns WHERE room_code = ? ORDER BY id ASC;",
+                (room_code,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+        return [dict(row) for row in rows]

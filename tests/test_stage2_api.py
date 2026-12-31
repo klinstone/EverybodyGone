@@ -253,13 +253,15 @@ def test_squads_edit_kick_limits_pending_rolls_retry_and_epilogue(tmp_path: Path
         assert room["state"]["vehicles"] == []
         assert room["state"]["season"] == "winter"
         assert room["state"]["display_date"] == "15 декабря 2026, 20:00"
+        # Nominative season in prologue (not genitive "зимы")
+        assert "(зима)" in room["state"]["prologue_text"]
+        assert "(зимы)" not in room["state"]["prologue_text"]
 
         j1 = client.post(
             f"/api/rooms/{code}/join",
             json={
                 "name": "Алексей",
                 "gender": "M",
-                "personal_goal": "GOAL_P1",
                 "carried": ["A", "B", "C", "D", "E", "F"],
             },
         ).json()
@@ -346,19 +348,40 @@ def test_squads_edit_kick_limits_pending_rolls_retry_and_epilogue(tmp_path: Path
         assert p1_view["my_secret_roll"] is not None
         assert p1_view["my_turn_delta"]["hp_delta"] == -5
         assert p1_view["my_turn_delta"]["items_overflowed"] == ["Сумка (оставлен в: Стартовая квартира)"]
+        assert "last_random_event_tone" in rev1
+        assert "last_infra_changes" in rev1
+        assert "last_random_event_tone" in p1_view
+        assert "last_infra_changes" in p1_view
+
+        # Auto-saved text log created in tmp_path/logs/<log_filename>
+        log_filename = admin_after_retry["state"]["log_filename"]
+        assert log_filename.endswith(f"_{code}.txt")
+        log_path = tmp_path / "logs" / log_filename
+        assert log_path.is_file()
+        log_text_t1 = log_path.read_text(encoding="utf-8")
+        assert "ХОД 1" in log_text_t1
+        assert "Ищу инструменты" in log_text_t1
+        assert "reasoning=10" in log_text_t1
 
         # Prefix dedup applied
         assert rev1["chronicle_recent"] == ["[Ход 1] Публичная запись хода 1."]
         assert admin_after_retry["state"]["secret_log"] == ["[Ход 1] SECRET_LOG_ENTRY_1"]
 
-        # Turn 2: all die -> automatic EPILOGUE
+        # Turn 2: all die -> automatic EPILOGUE (all_dead, cannot continue sandbox)
         client.post(f"/api/rooms/{code}/host/action", json={"action": "next_turn"})
         client.post(f"/api/rooms/{code}/submit", json={"token": tok1, "action_text": "Выхожу", "is_ready": True, "auto_resolve": False})
         client.post(f"/api/rooms/{code}/submit", json={"token": tok2, "action_text": "Выхожу", "is_ready": True, "auto_resolve": False})
         ep = client.post(f"/api/rooms/{code}/host/action", json={"action": "force_resolve"}).json()["state"]
         assert ep["phase"] == "EPILOGUE"
+        assert ep["epilogue_reason"] == "all_dead"
+        assert ep["can_continue_sandbox"] is False
         assert ep["epilogue"] is not None
         assert client.get(f"/api/rooms/{code}/epilogue/secrets").status_code == 200
+        # continue_sandbox rejected on all_dead
+        bad_sb = client.post(f"/api/rooms/{code}/host/action", json={"action": "continue_sandbox"})
+        assert bad_sb.status_code == 409
+        # Log updated with epilogue
+        assert "ЭПИЛОГ" in log_path.read_text(encoding="utf-8")
 
 
 def test_countdown_start_cancel_and_complete_plus_ws_sanitization(tmp_path: Path) -> None:
@@ -442,3 +465,80 @@ def test_countdown_start_cancel_and_complete_plus_ws_sanitization(tmp_path: Path
             assert "natural_roll" in p1_rolls["data"]["my_public_roll"]
             assert p1_rolls["data"]["secret_roll"] is not None
             assert host_events[-1]["data"]["phase"] == "REVIEW"
+
+
+def test_goal_reached_sandbox_manual_epilogue_and_leave_auto_afk(tmp_path: Path) -> None:
+    db_path = tmp_path / "v3_flow.db"
+    app = create_app(db_path=db_path, llm_client=_ScriptedLLM(), countdown_seconds=5.0)
+
+    with TestClient(app) as client:
+        # Target = 1 day (24h)
+        room = client.post(
+            "/api/rooms",
+            json={"target_years": 0, "target_months": 0, "target_days": 1, "region": "Томск"},
+        ).json()
+        code = room["room_code"]
+        assert room["state"]["target_hours"] == 24
+        assert "max_turns" not in room["state"]
+
+        # Join 3 players; p3 leaves in LOBBY -> removed cleanly
+        j1 = client.post(f"/api/rooms/{code}/join", json={"name": "Аня", "gender": "F"}).json()
+        j2 = client.post(f"/api/rooms/{code}/join", json={"name": "Боря", "gender": "M"}).json()
+        j3 = client.post(f"/api/rooms/{code}/join", json={"name": "Лишний", "gender": "M"}).json()
+        tok1, tok2, tok3 = j1["player_token"], j2["player_token"], j3["player_token"]
+
+        left_lobby = client.post(f"/api/rooms/{code}/leave", json={"token": tok3})
+        assert left_lobby.status_code == 200
+        assert [p["id"] for p in left_lobby.json()["state"]["players"]] == ["p1", "p2"]
+
+        client.post(f"/api/rooms/{code}/host/action", json={"action": "start_game"})
+        client.post(f"/api/rooms/{code}/host/action", json={"action": "set_step_hours", "step_hours": 24})
+
+        # p1 is ready, p2 leaves during PLANNING -> p2 becomes AFK & countdown starts!
+        client.post(
+            f"/api/rooms/{code}/submit",
+            json={"token": tok1, "action_text": "Держусь сутки", "is_ready": True, "auto_resolve": False},
+        )
+        with client.websocket_connect(f"/ws/{code}?role=host") as ws_host:
+            assert ws_host.receive_json()["type"] == "state_updated"
+            left_active = client.post(f"/api/rooms/{code}/leave", json={"token": tok2})
+            assert left_active.status_code == 200
+            p2_state = next(p for p in left_active.json()["state"]["players"] if p["id"] == "p2")
+            assert p2_state["is_afk"] is True
+            msg1 = ws_host.receive_json()
+            msg2 = ws_host.receive_json()
+            assert {msg1["type"], msg2["type"]} == {"state_updated", "countdown_started"}
+
+        # Force resolve Turn 1 (+24h -> elapsed=28 >= 24) -> goal_reached EPILOGUE!
+        ep = client.post(f"/api/rooms/{code}/host/action", json={"action": "force_resolve"}).json()["state"]
+        assert ep["phase"] == "EPILOGUE"
+        assert ep["epilogue_reason"] == "goal_reached"
+        assert ep["can_continue_sandbox"] is True
+        assert ep["epilogue"] is not None
+
+        # Continue in sandbox mode
+        sb = client.post(
+            f"/api/rooms/{code}/host/action",
+            json={"action": "continue_sandbox", "step_hours": 24},
+        ).json()["state"]
+        assert sb["phase"] == "PLANNING"
+        assert sb["sandbox_mode"] is True
+        assert sb["epilogue_reason"] is None
+        assert sb["can_continue_sandbox"] is False
+        assert sb["epilogue"] is None
+
+        # Next turn stays in REVIEW (sandbox ignores target_hours)
+        client.post(
+            f"/api/rooms/{code}/submit",
+            json={"token": tok1, "action_text": "Продолжаю жить", "is_ready": True, "auto_resolve": False},
+        )
+        rev2 = client.post(f"/api/rooms/{code}/host/action", json={"action": "force_resolve"}).json()["state"]
+        assert rev2["phase"] == "REVIEW"
+        assert rev2["sandbox_mode"] is True
+
+        # Manual epilogue sets reason="manual", can_continue_sandbox=False
+        manual_ep = client.post(f"/api/rooms/{code}/host/action", json={"action": "trigger_epilogue"}).json()["state"]
+        assert manual_ep["phase"] == "EPILOGUE"
+        assert manual_ep["epilogue_reason"] == "manual"
+        assert manual_ep["can_continue_sandbox"] is False
+        assert client.post(f"/api/rooms/{code}/host/action", json={"action": "continue_sandbox"}).status_code == 409

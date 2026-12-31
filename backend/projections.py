@@ -27,7 +27,7 @@ def _public_location(loc: Location) -> dict[str, Any]:
 
 
 def _public_player(player: Player) -> dict[str, Any]:
-    """Serialize player publicly: NO token, NO personal_goal."""
+    """Serialize player publicly (no token)."""
     return {
         "id": player.id,
         "is_bot": player.is_bot,
@@ -95,7 +95,13 @@ def _shared_public_world(
         "room_code": state.room_code,
         "turn": state.turn,
         "planning_turn": planning_turn,
-        "max_turns": state.max_turns,
+        "target_years": state.target_years,
+        "target_months": state.target_months,
+        "target_days": state.target_days,
+        "target_hours": state.target_hours,
+        "sandbox_mode": state.sandbox_mode,
+        "epilogue_reason": state.epilogue_reason,
+        "can_continue_sandbox": state.can_continue_sandbox,
         "turn_version": state.turn_version,
         "phase": state.phase,
         "pvp_enabled": state.pvp_enabled,
@@ -125,6 +131,8 @@ def _shared_public_world(
             if r.is_public and r.kind in ("squad", "solo")
         ],
         "last_narrative": state.last_narrative.model_dump() if state.last_narrative else None,
+        "last_random_event_tone": state.last_random_event_tone,
+        "last_infra_changes": [c.model_dump() for c in state.last_infra_changes],
         "epilogue": _host_epilogue(epilogue, state.phase),
         "canon_facts": list(state.canon_facts),
         "chronicle_recent": list(state.chronicle_recent),
@@ -139,7 +147,7 @@ def host_projection(
     """Shared TV (/host) projection.
 
     Strictly omits: player.token, secret_log, secrets_revealed, secret_intent,
-    last_secret_rolls, last_player_notes, personal_goal, natural_roll/modifiers,
+    last_secret_rolls, last_player_notes, natural_roll/modifiers,
     unready action drafts, and raw resource counts.
     """
     payload = _shared_public_world(state, epilogue=epilogue)
@@ -170,7 +178,6 @@ def player_projection(
     my_turn_delta = state.last_player_deltas.get(player_id)
 
     me_data = _public_player(player)
-    me_data["personal_goal"] = player.personal_goal
 
     payload = _shared_public_world(state, epilogue=epilogue)
     payload["role_view"] = "player"

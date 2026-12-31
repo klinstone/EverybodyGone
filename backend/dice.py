@@ -5,6 +5,7 @@ import random
 from backend.models import (
     GameState,
     Player,
+    PlayerSubmission,
     RollBand,
     RollModifiers,
     RollResult,
@@ -47,6 +48,21 @@ def compute_state_modifier(player: Player) -> int:
     return mod
 
 
+def is_player_idle(
+    player: Player,
+    submission: PlayerSubmission | None,
+    valid_squad_ids: set[str],
+) -> bool:
+    """Return True if player is AFK or has an empty solo submission (no squad, no action_text)."""
+    if player.is_afk:
+        return True
+    if submission is None:
+        return True
+    if submission.squad_id and submission.squad_id in valid_squad_ids:
+        return False
+    return not submission.action_text.strip()
+
+
 def roll_single_d100(
     *,
     roll_id: str,
@@ -85,18 +101,26 @@ def roll_turn_dice(
     """Roll all d100 dice for the current turn.
 
     Rules:
-    - AFK players (`is_afk == True`) do NOT get public or secret rolls.
-    - Squad roll: +3 per member beyond the creator (no artificial +10 cap; total clamped [-40, +40]).
-    - Secret in squad: -3 to the shared squad roll per squad member with non-empty secret_intent.
+    - AFK players and players with empty solo submission (e.g. on force_resolve)
+      do NOT get public or secret rolls.
+    - Squad roll: +3 per member beyond creator (no +10 cap; total clamped [-40, +40]).
+    - Secret in squad: -3 per squad member (including creator) with non-empty secret_intent.
     - Secret in solo: -10 to the solo player's main roll.
+    - PvP defense_rolls: ONLY when pvp_enabled=True AND a location has >= 2 active players.
     - Crits depend STRICTLY on natural_roll (1-2 / 99-100).
     """
     generator = rng or random.Random()
     subs_by_player = {s.player_id: s for s in state.submissions}
-    active_players = [p for p in state.players if p.status == "active"]
-    acting_players = [p for p in active_players if not p.is_afk]
-
     valid_squads = {sq.id: sq for sq in state.squads}
+    valid_squad_ids = set(valid_squads.keys())
+
+    active_players = [p for p in state.players if p.status == "active"]
+    acting_players = [
+        p
+        for p in active_players
+        if not is_player_idle(p, subs_by_player.get(p.id), valid_squad_ids)
+    ]
+
     squad_members: dict[str, list[Player]] = {sq.id: [] for sq in state.squads}
     solo_players: list[Player] = []
 
@@ -147,7 +171,7 @@ def roll_turn_dice(
             )
         )
 
-    # 2. One roll per solo active non-AFK player
+    # 2. One roll per active non-idle solo player
     for player in solo_players:
         sub = subs_by_player.get(player.id)
         has_secret = bool(sub and sub.secret_intent.strip())
@@ -169,7 +193,7 @@ def roll_turn_dice(
             )
         )
 
-    # 3. Private secret_intent roll for each active non-AFK player with non-empty secret_intent
+    # 3. Private secret_intent roll for each acting player with non-empty secret_intent
     for player in acting_players:
         sub = subs_by_player.get(player.id)
         if not sub or not sub.secret_intent.strip():
@@ -190,24 +214,31 @@ def roll_turn_dice(
             label=f"Секретное действие: {player.name}",
         )
 
-    # 4. Hidden defense_roll per active player when PvP is enabled
+    # 4. Hidden defense_roll ONLY when pvp_enabled=True AND >= 2 active players share a location
     if state.pvp_enabled:
+        counts_by_loc: dict[str, int] = {}
         for player in active_players:
-            modifiers = RollModifiers(
-                help=0,
-                state=compute_state_modifier(player),
-                secret=0,
-            )
-            defense_rolls[player.id] = roll_single_d100(
-                roll_id=f"roll_def_{player.id}",
-                kind="defense",
-                player_id=player.id,
-                participant_ids=[player.id],
-                natural_roll=generator.randint(1, 100),
-                modifiers=modifiers,
-                is_public=False,
-                label=f"Защита (PvP): {player.name}",
-            )
+            counts_by_loc[player.location_id] = counts_by_loc.get(player.location_id, 0) + 1
+        contested_locs = {lid for lid, cnt in counts_by_loc.items() if cnt >= 2}
+        if contested_locs:
+            for player in active_players:
+                if player.location_id not in contested_locs:
+                    continue
+                modifiers = RollModifiers(
+                    help=0,
+                    state=compute_state_modifier(player),
+                    secret=0,
+                )
+                defense_rolls[player.id] = roll_single_d100(
+                    roll_id=f"roll_def_{player.id}",
+                    kind="defense",
+                    player_id=player.id,
+                    participant_ids=[player.id],
+                    natural_roll=generator.randint(1, 100),
+                    modifiers=modifiers,
+                    is_public=False,
+                    label=f"Защита (PvP): {player.name}",
+                )
 
     return TurnRolls(
         public_rolls=public_rolls,

@@ -10,6 +10,7 @@ TimeOfDay = Literal["morning", "day", "evening", "night"]
 GamePhase = Literal["LOBBY", "PLANNING", "RESOLVING", "REVIEW", "EPILOGUE"]
 Gender = Literal["M", "F"]
 PlayerStatus = Literal["active", "incapacitated", "dead"]
+EpilogueReason = Literal["goal_reached", "all_dead", "manual"]
 SkillName = Literal[
     "driving",
     "medicine",
@@ -36,6 +37,12 @@ RollBand = Literal[
     "critical_success",
 ]
 EventTone = Literal["positive", "negative", "atmospheric"]
+
+
+def compute_target_hours(years: int = 0, months: int = 0, days: int = 10) -> int:
+    """Compute survival goal duration in hours (minimum 24h)."""
+    total = max(0, years) * 365 * 24 + max(0, months) * 30 * 24 + max(0, days) * 24
+    return max(24, total)
 
 
 class StrictModel(BaseModel):
@@ -107,7 +114,6 @@ class Player(StrictModel):
     stress: int = 35
     injuries: list[Injury] = Field(default_factory=list)
     skills: PlayerSkills = Field(default_factory=PlayerSkills)
-    personal_goal: str | None = None
     carried: list[str] = Field(default_factory=list)
 
 
@@ -123,6 +129,13 @@ class Infrastructure(StrictModel):
     fuel_diesel: Literal["fresh", "degrading", "gelled", "dead"] = "fresh"
     fuel_lpg: Literal["viable", "low_evaporation_cold"] = "viable"
     city_hazards: list[str] = Field(default_factory=list)
+
+
+class InfraChange(StrictModel):
+    field: str
+    label: str
+    before: str
+    after: str
 
 
 class ActiveThreat(StrictModel):
@@ -187,6 +200,7 @@ class RandomEventDirective(StrictModel):
 class DecayResult(StrictModel):
     immediate_world_events: list[str] = Field(default_factory=list)
     background_transitions: list[str] = Field(default_factory=list)
+    infra_changes: list[InfraChange] = Field(default_factory=list)
     weather_changed: bool = False
     season_changed: bool = False
 
@@ -222,6 +236,8 @@ class PlayerOp(StrictModel):
     add_injury_name: str | None = None
     add_injury_severity: InjurySeverity | None = None
     add_injury_hours: int | None = None
+    heal_injuries: list[str] = Field(default_factory=list)
+    reduce_injury_hours: int = 0
     skill_up: SkillName | None = None
     set_status: PlayerStatus | None = None
 
@@ -290,7 +306,7 @@ class ArbiterOutput(StrictModel):
     add_archives: list[str]
     add_canon_facts: list[str]
     environment: EnvironmentPatch | None
-    facts: list[FactItem]
+    facts: list[FactItem] = Field(..., min_length=1)
     player_notes: list[PlayerPrivateNote]
     chronicle_public_entry: str
     secret_log_entries: list[str]
@@ -334,11 +350,19 @@ class PatchReport(StrictModel):
 class GameState(StrictModel):
     room_code: str
     turn: int = 0
-    max_turns: int = 15
     turn_version: int = 0
     phase: GamePhase = "LOBBY"
     pvp_enabled: bool = True
     prologue_text: str = ""
+
+    # Survival time goal & sandbox mode
+    target_years: int = 0
+    target_months: int = 0
+    target_days: int = 10
+    target_hours: int = 240
+    sandbox_mode: bool = False
+    epilogue_reason: EpilogueReason | None = None
+    can_continue_sandbox: bool = False
 
     # Concrete calendar time & environment
     start_datetime: str = "2026-12-15T20:00"
@@ -370,14 +394,17 @@ class GameState(StrictModel):
     previous_summary: str = ""
     last_player_notes: dict[str, str] = Field(default_factory=dict)
     last_player_deltas: dict[str, PlayerTurnDelta] = Field(default_factory=dict)
+    last_random_event_tone: EventTone | None = None
+    last_infra_changes: list[InfraChange] = Field(default_factory=list)
 
-    # Memory
+    # Memory & auto-logging
     canon_facts: list[str] = Field(default_factory=list)
     chronicle_recent: list[str] = Field(default_factory=list)
     chronicle_archive: list[str] = Field(default_factory=list)
     secret_log: list[str] = Field(default_factory=list)
     last_event_id: str | None = None
     last_complication_ids: list[str] = Field(default_factory=list)
+    log_filename: str = ""
 
 
 # ---------------------------------------------------------------------------

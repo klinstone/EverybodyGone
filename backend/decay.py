@@ -3,7 +3,7 @@ from __future__ import annotations
 import random
 from datetime import datetime, timedelta
 
-from backend.models import DecayResult, GameState, Season, TimeOfDay
+from backend.models import DecayResult, GameState, InfraChange, Season, TimeOfDay
 
 SEASON_BASE_TEMP: dict[Season, int] = {
     "winter": -15,
@@ -27,6 +27,17 @@ MONTHS_RU: tuple[str, ...] = (
     "ноября",
     "декабря",
 )
+
+INFRA_FIELD_LABELS: dict[str, str] = {
+    "grid_power": "Электросеть",
+    "internet_cell": "Связь и интернет",
+    "heating": "Отопление",
+    "tap_water": "Водопровод",
+    "food_status": "Свежесть еды",
+    "fuel_gasoline": "Бензин",
+    "fuel_diesel": "Дизель",
+    "fuel_lpg": "Газ (LPG)",
+}
 
 DIESEL_GEL_TEMP_C = -30
 
@@ -137,14 +148,18 @@ def _compute_food_status(elapsed_hours: int, temperature_c: int, current: str) -
     return candidate
 
 
-def _update_city_hazards(state: GameState, elapsed_hours: int) -> list[str]:
+def _update_city_hazards(
+    state: GameState, elapsed_hours: int
+) -> tuple[list[str], list[str]]:
     hazards = list(state.infrastructure.city_hazards)
     days = elapsed_hours / 24.0
     changes: list[str] = []
+    added_tags: list[str] = []
 
     def ensure_tag(tag: str) -> None:
         if tag not in hazards:
             hazards.append(tag)
+            added_tags.append(tag)
             changes.append(f"city_hazards += {tag}")
 
     def remove_tag(tag: str) -> None:
@@ -171,7 +186,7 @@ def _update_city_hazards(state: GameState, elapsed_hours: int) -> list[str]:
         ensure_tag("structural_decay")
 
     state.infrastructure.city_hazards = hazards
-    return changes
+    return changes, added_tags
 
 
 def advance_time_and_decay(
@@ -208,14 +223,16 @@ def advance_time_and_decay(
         state.weather = new_weather
 
     infra = state.infrastructure
-    prev_grid = infra.grid_power
-    prev_net = infra.internet_cell
-    prev_heat = infra.heating
-    prev_water = infra.tap_water
-    prev_food = infra.food_status
-    prev_gas = infra.fuel_gasoline
-    prev_diesel = infra.fuel_diesel
-    prev_lpg = infra.fuel_lpg
+    prev_values = {
+        "grid_power": infra.grid_power,
+        "internet_cell": infra.internet_cell,
+        "heating": infra.heating,
+        "tap_water": infra.tap_water,
+        "food_status": infra.food_status,
+        "fuel_gasoline": infra.fuel_gasoline,
+        "fuel_diesel": infra.fuel_diesel,
+        "fuel_lpg": infra.fuel_lpg,
+    }
 
     # 1. grid_power: online [0,8) -> unstable [8,20) -> offline [20+)
     if new_elapsed < 8:
@@ -243,7 +260,7 @@ def advance_time_and_decay(
 
     # 4. tap_water: online [0,20) -> low_pressure [20,44) -> offline [44+); pipes_burst if no heat & T<=-5 >48h
     if infra.heating == "offline" and state.temperature_c <= -5:
-        if prev_heat == "offline":
+        if prev_values["heating"] == "offline":
             offline_cold_hours = step_hours
         else:
             offline_cold_hours = max(0, min(step_hours, new_elapsed - 32))
@@ -251,7 +268,7 @@ def advance_time_and_decay(
     elif state.temperature_c > -5:
         state.freezing_without_heat_hours = 0
 
-    if prev_water == "pipes_burst" or (
+    if prev_values["tap_water"] == "pipes_burst" or (
         infra.heating == "offline"
         and state.temperature_c <= -5
         and state.freezing_without_heat_hours > 48
@@ -266,7 +283,7 @@ def advance_time_and_decay(
 
     # 5. food_status
     infra.food_status = _compute_food_status(
-        new_elapsed, state.temperature_c, prev_food
+        new_elapsed, state.temperature_c, prev_values["food_status"]
     )  # type: ignore[assignment]
 
     # 6. fuels (diesel gels only at <= -30°C)
@@ -293,50 +310,60 @@ def advance_time_and_decay(
 
     infra.fuel_lpg = "low_evaporation_cold" if state.temperature_c <= -5 else "viable"
 
-    # Separate immediate vs background transitions
+    new_values = {
+        "grid_power": infra.grid_power,
+        "internet_cell": infra.internet_cell,
+        "heating": infra.heating,
+        "tap_water": infra.tap_water,
+        "food_status": infra.food_status,
+        "fuel_gasoline": infra.fuel_gasoline,
+        "fuel_diesel": infra.fuel_diesel,
+        "fuel_lpg": infra.fuel_lpg,
+    }
+
     immediate: list[str] = []
     background: list[str] = []
+    infra_changes: list[InfraChange] = []
 
-    if prev_grid != infra.grid_power:
-        if infra.grid_power == "offline":
+    for field, prev_val in prev_values.items():
+        new_val = new_values[field]
+        if prev_val == new_val:
+            continue
+        infra_changes.append(
+            InfraChange(
+                field=field,
+                label=INFRA_FIELD_LABELS[field],
+                before=prev_val,
+                after=new_val,
+            )
+        )
+        if field == "grid_power" and new_val == "offline":
             immediate.append("В городе окончательно погасло электричество (grid_power -> offline).")
-        else:
-            background.append(f"grid_power: {prev_grid} -> {infra.grid_power}")
-
-    if prev_net != infra.internet_cell:
-        background.append(f"internet_cell: {prev_net} -> {infra.internet_cell}")
-
-    if prev_heat != infra.heating:
-        if infra.heating == "offline":
+        elif field == "heating" and new_val == "offline":
             immediate.append("Центральное отопление отключилось (heating -> offline).")
-        else:
-            background.append(f"heating: {prev_heat} -> {infra.heating}")
-
-    if prev_water != infra.tap_water:
-        if infra.tap_water == "pipes_burst":
+        elif field == "tap_water" and new_val == "pipes_burst":
             immediate.append("Водопроводные трубы перемёрзли и лопнули (tap_water -> pipes_burst).")
-        elif infra.tap_water == "offline" and prev_water in ("online", "low_pressure"):
+        elif field == "tap_water" and new_val == "offline" and prev_val in ("online", "low_pressure"):
             immediate.append("Вода в кранах полностью пропала (tap_water -> offline).")
         else:
-            background.append(f"tap_water: {prev_water} -> {infra.tap_water}")
+            background.append(f"{field}: {prev_val} -> {new_val}")
 
-    if prev_food != infra.food_status:
-        background.append(f"food_status: {prev_food} -> {infra.food_status}")
-
-    if prev_gas != infra.fuel_gasoline:
-        background.append(f"fuel_gasoline: {prev_gas} -> {infra.fuel_gasoline}")
-
-    if prev_diesel != infra.fuel_diesel:
-        background.append(f"fuel_diesel: {prev_diesel} -> {infra.fuel_diesel}")
-
-    if prev_lpg != infra.fuel_lpg:
-        background.append(f"fuel_lpg: {prev_lpg} -> {infra.fuel_lpg}")
-
-    background.extend(_update_city_hazards(state, new_elapsed))
+    hazard_changes, added_hazards = _update_city_hazards(state, new_elapsed)
+    background.extend(hazard_changes)
+    for tag in added_hazards:
+        infra_changes.append(
+            InfraChange(
+                field="city_hazards",
+                label="Угрозы города",
+                before="",
+                after=tag,
+            )
+        )
 
     return DecayResult(
         immediate_world_events=immediate,
         background_transitions=background,
+        infra_changes=infra_changes,
         weather_changed=weather_changed,
         season_changed=season_changed,
     )

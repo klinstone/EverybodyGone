@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from backend.config import PROMPTS_DIR, get_settings
 from backend.decay import advance_time_and_decay
-from backend.dice import roll_turn_dice
+from backend.dice import is_player_idle, roll_turn_dice
 from backend.events import maybe_pick_random_event, pick_complication_hints
 from backend.llm_client import LLMCallResult, StructuredLLMClient
 from backend.models import (
@@ -96,6 +96,7 @@ def build_arbiter_payload(
     decay_result: DecayResult,
     random_event: RandomEventDirective | None,
     pre_warnings: list[str],
+    pre_consumed: list[str] | None = None,
     complication_hints: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build Arbiter input with compressed inactive locations and capped history."""
@@ -108,6 +109,9 @@ def build_arbiter_payload(
             "previous_summary",
             "last_player_notes",
             "last_player_deltas",
+            "last_random_event_tone",
+            "last_infra_changes",
+            "log_filename",
             "submissions",
             "squads",
         }
@@ -118,13 +122,32 @@ def build_arbiter_payload(
     state_dump["chronicle_archive"] = state_dump["chronicle_archive"][-HISTORY_LIMIT:]
     state_dump["secret_log"] = state_dump["secret_log"][-HISTORY_LIMIT:]
 
-    players_by_id = {p.id: p for p in state.players}
+    subs_by_pid = {s.player_id: s for s in state.submissions}
+    valid_squad_ids = {sq.id for sq in state.squads}
     prepared_subs: list[dict[str, Any]] = []
-    for sub in state.submissions:
-        sub_dump = sub.model_dump()
-        player = players_by_id.get(sub.player_id)
-        sub_dump["is_afk"] = bool(player.is_afk) if player else False
-        if sub.squad_id and not sub.action_text.strip() and not sub_dump["is_afk"]:
+    for player in state.players:
+        if player.status != "active":
+            continue
+        sub = subs_by_pid.get(player.id)
+        idle = is_player_idle(player, sub, valid_squad_ids)
+        if sub is not None:
+            sub_dump = sub.model_dump()
+        else:
+            sub_dump = {
+                "player_id": player.id,
+                "squad_id": None,
+                "action_text": "",
+                "secret_intent": "",
+                "is_ready": False,
+            }
+        sub_dump["is_afk"] = bool(player.is_afk)
+        sub_dump["is_idle"] = idle
+        if (
+            sub_dump["squad_id"]
+            and sub_dump["squad_id"] in valid_squad_ids
+            and not sub_dump["action_text"].strip()
+            and not idle
+        ):
             sub_dump["action_text"] = DEFAULT_SQUAD_HELP_TEXT
         prepared_subs.append(sub_dump)
 
@@ -141,6 +164,7 @@ def build_arbiter_payload(
             "temperature_c": state.temperature_c,
             "pvp_enabled": state.pvp_enabled,
             "is_long_turn": step_hours >= 168,
+            "pre_tick_consumed": list(pre_consumed or []),
             "pre_tick_warnings": pre_warnings,
             "complication_hints": list(complication_hints or []),
         },
@@ -226,6 +250,9 @@ def build_epilogue_payload(state: GameState) -> dict[str, Any]:
             "last_secret_rolls",
             "last_player_notes",
             "last_player_deltas",
+            "last_random_event_tone",
+            "last_infra_changes",
+            "log_filename",
         }
     )
     state_dump["players"] = _strip_player_tokens(state_dump["players"])
@@ -234,6 +261,9 @@ def build_epilogue_payload(state: GameState) -> dict[str, Any]:
             "room_code": state.room_code,
             "turns_played": state.turn,
             "elapsed_hours": state.elapsed_hours,
+            "target_hours": state.target_hours,
+            "sandbox_mode": state.sandbox_mode,
+            "epilogue_reason": state.epilogue_reason,
             "current_datetime": state.current_datetime,
             "display_date": state.display_date,
             "season": state.season,
@@ -253,6 +283,7 @@ class TurnExecutionResult(BaseModel):
     decay_result: DecayResult
     random_event: RandomEventDirective | None = None
     complication_hints: list[str] = Field(default_factory=list)
+    pre_consumed: list[str] = Field(default_factory=list)
     pre_warnings: list[str] = Field(default_factory=list)
     patch_report: PatchReport
     arbiter_result: LLMCallResult[ArbiterOutput]
@@ -289,8 +320,16 @@ async def run_turn(
         rng=rng,
         update_weather=update_weather,
     )
+    working.last_infra_changes = list(decay_result.infra_changes)
+
     pre_healed: dict[str, list[str]] = {}
-    pre_warnings = apply_pre_arbiter_tick(working, step_hours, healed_out=pre_healed)
+    pre_consumed: list[str] = []
+    pre_warnings = apply_pre_arbiter_tick(
+        working,
+        step_hours,
+        healed_out=pre_healed,
+        consumed_out=pre_consumed,
+    )
 
     rolls = existing_rolls if existing_rolls is not None else roll_turn_dice(working, rng=rng)
     working.pending_rolls = rolls
@@ -300,6 +339,7 @@ async def run_turn(
         await on_rolls_ready(working.model_copy(deep=True), rolls)
 
     random_event = maybe_pick_random_event(working, rng=rng)
+    working.last_random_event_tone = random_event.tone if random_event is not None else None
     if random_event is not None:
         working.last_event_id = random_event.id
 
@@ -313,6 +353,7 @@ async def run_turn(
         decay_result=decay_result,
         random_event=random_event,
         pre_warnings=pre_warnings,
+        pre_consumed=pre_consumed,
         complication_hints=comp_hints,
     )
     arbiter_result = await llm_client.generate_structured(
@@ -349,7 +390,18 @@ async def run_turn(
 
     working.last_narrative = narrator_result.parsed
     working.previous_summary = prior_summary
-    working.phase = "EPILOGUE" if all_players_dead(working) else "REVIEW"
+    if all_players_dead(working):
+        working.phase = "EPILOGUE"
+        working.epilogue_reason = "all_dead"
+        working.can_continue_sandbox = False
+    elif not working.sandbox_mode and working.elapsed_hours >= working.target_hours:
+        working.phase = "EPILOGUE"
+        working.epilogue_reason = "goal_reached"
+        working.can_continue_sandbox = True
+    else:
+        working.phase = "REVIEW"
+        working.epilogue_reason = None
+        working.can_continue_sandbox = False
 
     return TurnExecutionResult(
         state=working,
@@ -357,6 +409,7 @@ async def run_turn(
         decay_result=decay_result,
         random_event=random_event,
         complication_hints=comp_hints,
+        pre_consumed=pre_consumed,
         pre_warnings=pre_warnings,
         patch_report=patch_report,
         arbiter_result=arbiter_result,

@@ -54,6 +54,20 @@ def _remove_item_fuzzy(items: list[str], query: str) -> str | None:
     return None
 
 
+def _remove_injury_fuzzy(injuries: list[Injury], query: str) -> Injury | None:
+    """Case-insensitive exact-first, then substring removal of an injury by name."""
+    needle = query.strip().lower()
+    if not needle:
+        return None
+    for idx, inj in enumerate(injuries):
+        if inj.name.strip().lower() == needle:
+            return injuries.pop(idx)
+    for idx, inj in enumerate(injuries):
+        if needle in inj.name.lower():
+            return injuries.pop(idx)
+    return None
+
+
 def _next_injury_id(player: Player) -> str:
     existing = {inj.id for inj in player.injuries}
     n = 1
@@ -65,10 +79,11 @@ def _next_injury_id(player: Player) -> str:
 def _sync_player_status_from_hp(player: Player) -> None:
     player.hp = _clamp(player.hp, 0, 100)
     player.stress = _clamp(player.stress, 0, 100)
-    if player.hp <= 0:
+    if player.hp <= 0 or player.status == "dead":
         player.status = "dead"
         player.hp = 0
-    elif player.status != "dead" and player.hp <= 15:
+        player.injuries = []
+    elif player.hp <= 15:
         player.status = "incapacitated"
 
 
@@ -77,6 +92,7 @@ def apply_pre_arbiter_tick(
     step_hours: int,
     *,
     healed_out: dict[str, list[str]] | None = None,
+    consumed_out: list[str] | None = None,
 ) -> list[str]:
     """Deterministically consume resources and tick injury timers BEFORE calling Arbiter."""
     warnings: list[str] = []
@@ -99,6 +115,7 @@ def apply_pre_arbiter_tick(
             continue
 
         food_needed = count * daily_units
+        food_taken = min(loc.resources.food_rations, food_needed)
         if loc.resources.food_rations < food_needed:
             warnings.append(
                 f"pre_tick: food shortage at '{loc.id}' "
@@ -106,18 +123,30 @@ def apply_pre_arbiter_tick(
             )
         loc.resources.food_rations = max(0, loc.resources.food_rations - food_needed)
 
-        if loc.water_source not in FREE_WATER_SOURCES:
+        if loc.water_source in FREE_WATER_SOURCES:
+            water_taken = 0
+            water_note = f"вода: 0 (бесплатный источник: {loc.water_source})"
+        else:
             water_needed = count * daily_units
+            water_taken = min(loc.resources.water_rations, water_needed)
             if loc.resources.water_rations < water_needed:
                 warnings.append(
                     f"pre_tick: water shortage at '{loc.id}' "
                     f"(needed {water_needed}, had {loc.resources.water_rations})"
                 )
             loc.resources.water_rations = max(0, loc.resources.water_rations - water_needed)
+            water_note = f"воды: {water_taken}"
+
+        if consumed_out is not None:
+            consumed_out.append(
+                f"{loc.name} ({loc.id}): списано еды: {food_taken}, {water_note} "
+                f"(за {count} чел., {daily_units} сут.)"
+            )
 
     # Tick injury timers and sync status
     for player in state.players:
         if player.status == "dead":
+            player.injuries = []
             continue
 
         remaining: list[Injury] = []
@@ -143,7 +172,7 @@ def apply_arbiter_output(
     *,
     pre_healed_injuries: dict[str, list[str]] | None = None,
 ) -> PatchReport:
-    """Safely apply ArbiterOutput with isolated ops, FIFO canon_facts, and PlayerTurnDelta."""
+    """Safely apply ArbiterOutput with isolated ops, injury healing, FIFO canon_facts, and PlayerTurnDelta."""
     warnings: list[str] = []
     applied_ops = 0
     skipped_ops = 0
@@ -154,7 +183,6 @@ def apply_arbiter_output(
     players_by_id = {p.id: p for p in state.players}
     threats_by_id = {t.id: t for t in state.active_threats}
 
-    # Snapshot before-stats for PlayerTurnDelta
     before_hp = {p.id: p.hp for p in state.players}
     before_stress = {p.id: p.stress for p in state.players}
     before_loc = {p.id: p.location_id for p in state.players}
@@ -222,7 +250,6 @@ def apply_arbiter_output(
                         f"location_op '{loc.id}': remove_stash '{query}' not found"
                     )
 
-            # Case-insensitive deduplication for add_stash
             existing_stash = {item.strip().lower() for item in loc.stash}
             for item in op.add_stash:
                 cleaned = item.strip()
@@ -241,7 +268,7 @@ def apply_arbiter_output(
                     existing_features.add(cleaned.lower())
 
             applied_ops += 1
-        except Exception as exc:  # noqa: BLE001 — isolate bad op
+        except Exception as exc:  # noqa: BLE001
             warnings.append(f"location_op '{op.location_id}' failed: {exc}")
             skipped_ops += 1
 
@@ -308,8 +335,8 @@ def apply_arbiter_output(
                 skipped_ops += 1
                 continue
 
-            # Dead players stay dead forever
             if player.status == "dead":
+                player.injuries = []
                 warnings.append(f"player_op: '{player.id}' is already dead, op skipped")
                 skipped_ops += 1
                 continue
@@ -382,7 +409,32 @@ def apply_arbiter_output(
                         f"and location '{player.location_id}' missing; '{cleaned}' dropped"
                     )
 
-            # Injury
+            # Heal injuries (explicit fuzzy removal)
+            for query in op.heal_injuries:
+                healed_inj = _remove_injury_fuzzy(player.injuries, query)
+                if healed_inj is None:
+                    warnings.append(
+                        f"player_op '{player.id}': heal_injuries '{query}' not found"
+                    )
+                else:
+                    delta.injuries_healed.append(healed_inj.name)
+
+            # Reduce hours_remaining on all current injuries
+            if op.reduce_injury_hours > 0:
+                still_active: list[Injury] = []
+                for inj in player.injuries:
+                    inj.hours_remaining -= op.reduce_injury_hours
+                    if inj.hours_remaining <= 0:
+                        delta.injuries_healed.append(inj.name)
+                    else:
+                        still_active.append(inj)
+                player.injuries = still_active
+            elif op.reduce_injury_hours < 0:
+                warnings.append(
+                    f"player_op '{player.id}': ignored negative reduce_injury_hours={op.reduce_injury_hours}"
+                )
+
+            # Add new injury
             if op.add_injury_name and op.add_injury_severity:
                 hours = op.add_injury_hours
                 if hours is None or hours <= 0:
@@ -420,12 +472,13 @@ def apply_arbiter_output(
                         upgraded_players.add(player.id)
                         delta.skills_upgraded.append(op.skill_up)
 
-            # Status + HP consistency
+            # Status + HP consistency (clear injuries on death!)
             if op.set_status is not None:
                 player.status = op.set_status
             if player.hp <= 0 or player.status == "dead":
                 player.status = "dead"
                 player.hp = 0
+                player.injuries = []
                 if not was_dead:
                     newly_dead_player_ids.append(player.id)
             elif player.hp <= 15:

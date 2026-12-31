@@ -45,7 +45,9 @@ class _ReqModel(BaseModel):
 class CreateRoomRequest(_ReqModel):
     start_datetime: str | None = None
     region: str = "Томская область"
-    max_turns: int = Field(default=15, ge=1, le=100)
+    target_years: int = Field(default=0, ge=0, le=50)
+    target_months: int = Field(default=0, ge=0, le=120)
+    target_days: int = Field(default=10, ge=0, le=3650)
     pvp_enabled: bool = True
 
 
@@ -53,7 +55,6 @@ class JoinRoomRequest(_ReqModel):
     name: str
     age: int | None = None
     gender: Gender | None = None
-    personal_goal: str | None = None
     skills: PlayerSkills = Field(default_factory=PlayerSkills)
     carried: list[str] = Field(default_factory=list)
     existing_token: str | None = None
@@ -64,9 +65,12 @@ class ProfileRequest(_ReqModel):
     name: str | None = None
     age: int | None = None
     gender: Gender | None = None
-    personal_goal: str | None = None
     skills: PlayerSkills | None = None
     carried: list[str] | None = None
+
+
+class LeaveRoomRequest(_ReqModel):
+    token: str
 
 
 class CreateSquadRequest(_ReqModel):
@@ -107,6 +111,7 @@ class HostActionRequest(_ReqModel):
         "rollback_turn",
         "toggle_afk",
         "trigger_epilogue",
+        "continue_sandbox",
         "set_step_hours",
     ]
     step_hours: int | None = None
@@ -196,7 +201,9 @@ def create_app(
             state = await manager.create_room(
                 start_datetime=req.start_datetime,
                 region=req.region,
-                max_turns=req.max_turns,
+                target_years=req.target_years,
+                target_months=req.target_months,
+                target_days=req.target_days,
                 pvp_enabled=req.pvp_enabled,
             )
         except RoomError as exc:
@@ -223,7 +230,6 @@ def create_app(
                 name=req.name,
                 age=req.age,
                 gender=req.gender,
-                personal_goal=req.personal_goal,
                 skills=req.skills,
                 carried=req.carried,
                 existing_token=req.existing_token,
@@ -246,7 +252,6 @@ def create_app(
                 name=req.name,
                 age=req.age,
                 gender=req.gender,
-                personal_goal=req.personal_goal,
                 skills=req.skills,
                 carried=req.carried,
             )
@@ -254,6 +259,15 @@ def create_app(
         except RoomError as exc:
             _raise_http(exc)
         return {"player_id": player.id, "state": view}
+
+    @app.post("/api/rooms/{code}/leave")
+    async def leave_room(code: str, req: LeaveRoomRequest):
+        try:
+            await manager.leave_room(code, token=req.token)
+            view = await manager.get_state_view(code, role="host")
+        except RoomError as exc:
+            _raise_http(exc)
+        return {"ok": True, "state": view}
 
     @app.post("/api/rooms/{code}/squads")
     async def create_squad(code: str, req: CreateSquadRequest):
@@ -352,6 +366,8 @@ def create_app(
                 state = await manager.toggle_afk(code, req.player_id, req.is_afk)
             elif req.action == "trigger_epilogue":
                 state, _ = await manager.finish_game_epilogue(code)
+            elif req.action == "continue_sandbox":
+                state = await manager.continue_sandbox(code, step_hours=req.step_hours)
             elif req.action == "set_step_hours":
                 if req.step_hours is None:
                     raise InvalidActionError("step_hours is required for set_step_hours")

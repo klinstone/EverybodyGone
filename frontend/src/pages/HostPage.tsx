@@ -24,6 +24,12 @@ import { DiceCard } from '../components/DiceCard';
 import { HeaderBar } from '../components/HeaderBar';
 import {
   CONDITION_LABEL,
+  EPILOGUE_REASON_LABEL,
+  EVENT_TONE_CLASS,
+  EVENT_TONE_LABEL,
+  formatDaysFromHours,
+  formatInfraValue,
+  formatTargetGoal,
   FUEL_LABEL,
   HAZARD_LABEL,
   INFRA_VALUE_LABEL,
@@ -74,10 +80,12 @@ export function HostPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Room creation form (concrete datetime, no difficulty selector)
+  // Room creation form (concrete datetime, target survival duration)
   const [startDatetime, setStartDatetime] = useState<string>(defaultLocalDatetimeInput);
   const [region, setRegion] = useState('Томская область');
-  const [maxTurns, setMaxTurns] = useState(15);
+  const [targetYears, setTargetYears] = useState(0);
+  const [targetMonths, setTargetMonths] = useState(0);
+  const [targetDays, setTargetDays] = useState(10);
   const [pvpEnabled, setPvpEnabled] = useState(true);
 
   useEffect(() => {
@@ -174,7 +182,9 @@ export function HostPage() {
       const res = await createRoom({
         start_datetime: startDatetime || null,
         region: region.trim() || 'Томская область',
-        max_turns: maxTurns,
+        target_years: Math.max(0, targetYears),
+        target_months: Math.max(0, targetMonths),
+        target_days: Math.max(0, targetDays),
         pvp_enabled: pvpEnabled,
       });
       setState(res.state);
@@ -273,26 +283,85 @@ export function HostPage() {
                 />
               </label>
 
-              <label className="space-y-1.5 text-sm">
-                <span className="text-mist">Лимит ходов</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={100}
-                  value={maxTurns}
-                  onChange={(e) => setMaxTurns(Number(e.target.value))}
-                  className="w-full"
-                />
-              </label>
+              <div className="sm:col-span-2 space-y-2 text-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-mist">Целевой срок выживания</span>
+                  <div className="flex items-center gap-1.5">
+                    {[
+                      { label: '10 дней', y: 0, m: 0, d: 10 },
+                      { label: '3 месяца', y: 0, m: 3, d: 0 },
+                      { label: '1 год', y: 1, m: 0, d: 0 },
+                    ].map((preset) => {
+                      const active =
+                        targetYears === preset.y &&
+                        targetMonths === preset.m &&
+                        targetDays === preset.d;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => {
+                            setTargetYears(preset.y);
+                            setTargetMonths(preset.m);
+                            setTargetDays(preset.d);
+                          }}
+                          className={`rounded-lg border px-2.5 py-1 text-xs transition ${
+                            active
+                              ? 'border-amberlamp bg-amberlamp/20 text-amber-100'
+                              : 'border-edge bg-void text-mist hover:text-slate-100'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="grid grid-cols-3 gap-3">
+                  <label className="space-y-1 text-xs">
+                    <span className="text-mist">Годы</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={50}
+                      value={targetYears}
+                      onChange={(e) => setTargetYears(Math.max(0, Number(e.target.value) || 0))}
+                      className="w-full"
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="text-mist">Месяцы</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={120}
+                      value={targetMonths}
+                      onChange={(e) => setTargetMonths(Math.max(0, Number(e.target.value) || 0))}
+                      className="w-full"
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="text-mist">Дни</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={3650}
+                      value={targetDays}
+                      onChange={(e) => setTargetDays(Math.max(0, Number(e.target.value) || 0))}
+                      className="w-full"
+                    />
+                  </label>
+                </div>
+              </div>
 
-              <label className="flex items-center gap-3 pt-6 text-sm text-slate-200 cursor-pointer">
+              <label className="sm:col-span-2 flex items-center gap-3 pt-1 text-sm text-slate-200 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={pvpEnabled}
                   onChange={(e) => setPvpEnabled(e.target.checked)}
                   className="h-5 w-5 rounded border-edge bg-void accent-amberlamp"
                 />
-                <span>PvP между игроками (скрытые броски защиты)</span>
+                <span>PvP между игроками</span>
               </label>
             </div>
 
@@ -343,13 +412,15 @@ export function HostPage() {
         connected={connected}
         showConnection
         rightSlot={
-          <button
-            type="button"
-            onClick={handleLeaveRoom}
-            className="rounded-xl border border-edge bg-panel px-2.5 py-1.5 text-xs text-mist hover:text-slate-100"
-          >
-            Сменить
-          </button>
+          state.phase === 'LOBBY' ? (
+            <button
+              type="button"
+              onClick={handleLeaveRoom}
+              className="rounded-xl border border-edge bg-panel px-2.5 py-1.5 text-xs text-mist hover:text-slate-100"
+            >
+              Сменить
+            </button>
+          ) : undefined
         }
       />
 
@@ -404,8 +475,10 @@ export function HostPage() {
                   </div>
                 </div>
                 <div className="panel p-2.5">
-                  <div className="text-mist">Лимит ходов</div>
-                  <div className="font-medium text-slate-100">{state.max_turns}</div>
+                  <div className="text-mist">Цель</div>
+                  <div className="font-medium text-slate-100">
+                    {formatTargetGoal(state.target_years, state.target_months, state.target_days)}
+                  </div>
                 </div>
               </div>
 
@@ -494,6 +567,16 @@ export function HostPage() {
                   Ход {state.phase === 'PLANNING' ? state.planning_turn : state.turn} · Шаг:{' '}
                   {stepHoursLabel(state.current_step_hours)}
                 </span>
+                {state.sandbox_mode ? (
+                  <span className="badge border-sky-400/50 bg-sky-500/15 text-sky-100">
+                    Песочница · {formatDaysFromHours(state.elapsed_hours)}
+                  </span>
+                ) : (
+                  <span className="badge border-emerald-500/40 bg-emerald-500/10 text-emerald-100 font-mono">
+                    Прожито: {formatDaysFromHours(state.elapsed_hours)} из{' '}
+                    {formatDaysFromHours(state.target_hours)}
+                  </span>
+                )}
               </div>
               <div className="text-xl sm:text-2xl font-bold text-slate-50">
                 {state.display_date} · {TIME_OF_DAY_LABEL[state.time_of_day]} ·{' '}
@@ -537,7 +620,7 @@ export function HostPage() {
               <Loader2 className="h-8 w-8 animate-spin text-amberlamp shrink-0" />
               <div>
                 <h2 className="text-2xl font-bold text-slate-50">
-                  Арбитр и Рассказчик разыгрывают ход…
+                  Разыгрывается ход…
                 </h2>
                 <p className="text-sm text-mist">
                   На ТВ показаны только итоговые публичные броски d100. Натуральный бросок и
@@ -560,8 +643,15 @@ export function HostPage() {
         {state.phase === 'REVIEW' && state.last_narrative && (
           <section className="card p-6 sm:p-8 space-y-5 border-amberlamp/35">
             <div className="space-y-2">
-              <div className="text-xs font-semibold uppercase tracking-wider text-amberlamp">
-                Итоги хода {state.turn}
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold uppercase tracking-wider text-amberlamp">
+                  Итоги хода {state.turn}
+                </span>
+                {state.last_random_event_tone && (
+                  <span className={`badge ${EVENT_TONE_CLASS[state.last_random_event_tone]}`}>
+                    Случайное событие: {EVENT_TONE_LABEL[state.last_random_event_tone]}
+                  </span>
+                )}
               </div>
               <h2 className="text-2xl sm:text-4xl font-extrabold tracking-tight text-slate-50">
                 {state.last_narrative.headline}
@@ -571,6 +661,33 @@ export function HostPage() {
             <p className="text-lg sm:text-xl leading-relaxed text-slate-200 max-w-4xl">
               {state.last_narrative.public_summary}
             </p>
+
+            {state.last_infra_changes.length > 0 && (
+              <div className="rounded-xl border border-edge bg-void/70 px-4 py-3 space-y-1.5">
+                <div className="text-xs font-semibold uppercase tracking-wider text-mist">
+                  Изменения мира
+                </div>
+                <ul className="space-y-1 text-sm text-slate-200">
+                  {state.last_infra_changes.map((ch, idx) => (
+                    <li key={`${ch.field}-${idx}`}>
+                      <span className="text-mist">{ch.label}:</span>{' '}
+                      {ch.before ? (
+                        <>
+                          {formatInfraValue(ch.field, ch.before)} →{' '}
+                          <span className="text-amber-200 font-medium">
+                            {formatInfraValue(ch.field, ch.after)}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="text-amber-200 font-medium">
+                          {formatInfraValue(ch.field, ch.after)}
+                        </span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             <div className="rounded-xl border border-amberlamp/30 bg-amberlamp/10 px-4 py-3 text-base text-amber-100">
               <span className="font-semibold text-amberlamp">Далее: </span>
@@ -596,8 +713,15 @@ export function HostPage() {
         {state.phase === 'EPILOGUE' && (
           <section className="space-y-6">
             <div className="card p-8 space-y-5 border-amberlamp/40">
-              <div className="badge border-amberlamp/50 bg-amberlamp/15 text-amber-200">
-                Финал партии · Эпилог
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="badge border-amberlamp/50 bg-amberlamp/15 text-amber-200">
+                  Финал партии · Эпилог
+                </span>
+                {state.epilogue_reason && (
+                  <span className="badge border-edge bg-panel text-slate-200">
+                    {EPILOGUE_REASON_LABEL[state.epilogue_reason]}
+                  </span>
+                )}
               </div>
               <h1 className="text-3xl sm:text-5xl font-extrabold text-slate-50">
                 {state.epilogue?.title || 'История завершена'}
@@ -620,22 +744,49 @@ export function HostPage() {
                 </>
               ) : (
                 <p className="text-mist">
-                  Эпилог ещё не сгенерирован. Нажмите «Эпилог» на панели ведущего ниже.
+                  Эпилог ещё не готов. Нажмите «Эпилог» на панели ведущего ниже.
                 </p>
               )}
 
               <div className="pt-4 border-t border-edge space-y-4">
-                {!secrets ? (
+                <div className="flex flex-wrap items-center gap-3">
+                  {!secrets && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleRevealSecrets()}
+                      className="btn-primary text-base"
+                    >
+                      <Eye className="h-5 w-5" />
+                      Показать все тайны
+                    </button>
+                  )}
+
+                  {state.can_continue_sandbox && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void runHostAction({ action: 'continue_sandbox', step_hours: selectedStep })
+                      }
+                      className="btn-success text-base"
+                    >
+                      <Play className="h-5 w-5" />
+                      Продолжить (Песочница)
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => void handleRevealSecrets()}
-                    className="btn-primary text-base"
+                    onClick={handleLeaveRoom}
+                    className="btn-secondary text-base"
                   >
-                    <Eye className="h-5 w-5" />
-                    Показать все тайны
+                    Новая игра
                   </button>
-                ) : (
+                </div>
+
+                {secrets && (
                   <div className="rounded-2xl border border-amberlamp/40 bg-void p-5 space-y-3">
                     <div className="text-sm font-semibold uppercase tracking-wider text-amberlamp">
                       Раскрытые тайны партии
@@ -652,6 +803,17 @@ export function HostPage() {
                         ))}
                       </ul>
                     )}
+                  </div>
+                )}
+
+                {state.last_narrative && (
+                  <div className="rounded-xl border border-edge bg-void/70 p-4 space-y-1.5">
+                    <div className="text-xs font-semibold uppercase tracking-wider text-mist">
+                      Последний ход ({state.turn}): {state.last_narrative.headline}
+                    </div>
+                    <p className="text-sm text-slate-300 leading-relaxed">
+                      {state.last_narrative.public_summary}
+                    </p>
                   </div>
                 )}
               </div>
@@ -1024,7 +1186,7 @@ export function HostPage() {
                   className="btn-success py-2 text-xs sm:text-sm"
                 >
                   <RefreshCw className="h-4 w-4" />
-                  Повторить расчёт ИИ (с теми же кубиками)
+                  Повторить расчёт (с теми же кубиками)
                 </button>
               )}
 

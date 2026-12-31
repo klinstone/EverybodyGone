@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from backend.models import (
     ArbiterOutput,
+    FactItem,
     GameState,
     Injury,
     Location,
@@ -32,7 +33,7 @@ def _empty_arbiter(**overrides) -> ArbiterOutput:
         add_archives=[],
         add_canon_facts=[],
         environment=None,
-        facts=[],
+        facts=[FactItem(text="Факт", visibility="public", visible_to_player_ids=[])],
         player_notes=[],
         chronicle_public_entry="",
         secret_log_entries=[],
@@ -76,7 +77,8 @@ def test_pre_arbiter_consumption_includes_afk_and_tracks_healed_injuries() -> No
     )
 
     healed: dict[str, list[str]] = {}
-    apply_pre_arbiter_tick(state, step_hours=25, healed_out=healed)  # ceil(25/24) == 2 days
+    consumed: list[str] = []
+    apply_pre_arbiter_tick(state, step_hours=25, healed_out=healed, consumed_out=consumed)  # ceil(25/24) == 2 days
     loc_tap = next(l for l in state.locations if l.id == "loc_tap")
     loc_well = next(l for l in state.locations if l.id == "loc_well")
 
@@ -88,6 +90,10 @@ def test_pre_arbiter_consumption_includes_afk_and_tracks_healed_injuries() -> No
     assert loc_well.resources.water_rations == 5
     # Healed injury recorded
     assert healed == {"p1": ["Царапина"]}
+    # Concise pre_tick_consumed report returned for Arbiter
+    assert len(consumed) == 2
+    assert any("loc_tap" in c and "еды: 4" in c and "воды: 4" in c for c in consumed)
+    assert any("loc_well" in c and "бесплатный источник: well" in c for c in consumed)
 
 
 def test_drop_carried_overflow_delta_clear_features_and_stash_dedup() -> None:
@@ -242,3 +248,63 @@ def test_skill_up_blocked_under_168h_and_isolated_ops_and_permanent_death() -> N
     assert report.applied_ops == 1
     assert state.players[0].status == "dead"
     assert all_players_dead(state) is True
+
+
+def test_heal_injuries_reduce_injury_hours_and_clear_on_death() -> None:
+    state = GameState(
+        room_code="HEAL01",
+        locations=[Location(id="loc_1", name="Квартира")],
+        players=[
+            Player(
+                id="p1",
+                token="t1",
+                name="Ира",
+                location_id="loc_1",
+                injuries=[
+                    Injury(id="i1", name="Порез ладони", severity="minor", hours_remaining=24),
+                    Injury(id="i2", name="Вывих щиколотки", severity="major", hours_remaining=20),
+                    Injury(id="i3", name="Трещина ребра", severity="major", hours_remaining=72),
+                ],
+            ),
+            Player(
+                id="p2",
+                token="t2",
+                name="Олег",
+                location_id="loc_1",
+                hp=40,
+                injuries=[
+                    Injury(id="i1", name="Тяжёлый ожог", severity="critical", hours_remaining=120),
+                ],
+            ),
+        ],
+    )
+
+    apply_arbiter_output(
+        state,
+        _empty_arbiter(
+            player_ops=[
+                PlayerOp(
+                    player_id="p1",
+                    heal_injuries=["порез"],  # fuzzy match
+                    reduce_injury_hours=24,  # heals Вывих (20-24<=0), leaves Трещина (48h)
+                ),
+                PlayerOp(
+                    player_id="p2",
+                    hp_delta=-50,  # fatal -> clears injuries!
+                ),
+            ]
+        ),
+        step_hours=4,
+    )
+
+    p1, p2 = state.players
+    assert [(i.name, i.hours_remaining) for i in p1.injuries] == [("Трещина ребра", 48)]
+    assert state.last_player_deltas["p1"].injuries_healed == ["Порез ладони", "Вывих щиколотки"]
+    assert p2.status == "dead"
+    assert p2.hp == 0
+    assert p2.injuries == []
+
+    # Even if an already-dead player somehow carried injuries, pre_tick clears them
+    p2.injuries = [Injury(id="ix", name="Остаток", severity="minor", hours_remaining=10)]
+    apply_pre_arbiter_tick(state, step_hours=4)
+    assert p2.injuries == []

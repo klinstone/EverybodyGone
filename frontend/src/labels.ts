@@ -1,4 +1,6 @@
 import type {
+  EpilogueReason,
+  EventTone,
   GamePhase,
   ResourceLevel,
   RollBand,
@@ -143,6 +145,51 @@ export const CONDITION_LABEL: Record<string, string> = {
   damaged: 'Повреждена',
   broken: 'Сломана',
 };
+
+export const EVENT_TONE_LABEL: Record<EventTone, string> = {
+  positive: 'позитивное',
+  negative: 'негативное',
+  atmospheric: 'атмосферное',
+};
+
+export const EVENT_TONE_CLASS: Record<EventTone, string> = {
+  positive: 'border-emerald-400/50 bg-emerald-500/15 text-emerald-100',
+  negative: 'border-rose-400/50 bg-rose-500/15 text-rose-100',
+  atmospheric: 'border-sky-400/50 bg-sky-500/15 text-sky-100',
+};
+
+export const EPILOGUE_REASON_LABEL: Record<EpilogueReason, string> = {
+  goal_reached: 'Целевой срок выживания достигнут',
+  all_dead: 'Все участники погибли',
+  manual: 'Партия завершена ведущим',
+};
+
+export function formatInfraValue(field: string, value: string): string {
+  if (!value) return '—';
+  if (field === 'city_hazards') {
+    return HAZARD_LABEL[value] || value;
+  }
+  return INFRA_VALUE_LABEL[value] || value;
+}
+
+export function formatDaysFromHours(hours: number): string {
+  const days = hours / 24;
+  if (days < 1) {
+    return `${hours} ч`;
+  }
+  if (Math.abs(days - Math.round(days)) < 0.05) {
+    return `${Math.round(days)} дн.`;
+  }
+  return `${days.toFixed(1)} дн.`;
+}
+
+export function formatTargetGoal(years: number, months: number, days: number): string {
+  const parts: string[] = [];
+  if (years > 0) parts.push(`${years} г.`);
+  if (months > 0) parts.push(`${months} мес.`);
+  if (days > 0 || parts.length === 0) parts.push(`${days} дн.`);
+  return parts.join(' ');
+}
 
 export function stepHoursLabel(hours: number): string {
   const found = STEP_OPTIONS.find((o) => o.hours === hours);

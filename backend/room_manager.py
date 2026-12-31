@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import random
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import WebSocket
@@ -21,6 +23,7 @@ from backend.decay import (
     season_for_month,
     time_of_day_for_hour,
 )
+from backend.exporter import save_room_log
 from backend.llm_client import LLMCallError, OpenRouterClient, StructuredLLMClient
 from backend.models import (
     EpilogueOutput,
@@ -34,6 +37,7 @@ from backend.models import (
     Season,
     Squad,
     TurnRolls,
+    compute_target_hours,
 )
 from backend.patcher import CARRIED_LIMIT, all_players_dead
 from backend.pipeline import run_epilogue, run_turn
@@ -52,12 +56,13 @@ SOLO_ACTION_MAX_LEN = 400
 SECRET_INTENT_MAX_LEN = 300
 DEFAULT_COUNTDOWN_SECONDS = 5.0
 
+logger = logging.getLogger(__name__)
+
 _BOT_TEMPLATES: tuple[dict[str, Any], ...] = (
     {
         "name": "Сергей",
         "age": 31,
         "gender": "M",
-        "personal_goal": "Найти надёжную машину и генератор",
         "skills": {"driving": 2, "mechanics": 2, "survival": 1},
         "carried": ["Ключи", "Фонарик", "Мультитул"],
     },
@@ -65,7 +70,6 @@ _BOT_TEMPLATES: tuple[dict[str, Any], ...] = (
         "name": "Ольга",
         "age": 28,
         "gender": "F",
-        "personal_goal": "Собрать запас медикаментов для группы",
         "skills": {"medicine": 2, "crafting": 1, "survival": 1},
         "carried": ["Аптечка", "Блокнот", "Бутылка воды"],
     },
@@ -73,7 +77,6 @@ _BOT_TEMPLATES: tuple[dict[str, Any], ...] = (
         "name": "Дмитрий",
         "age": 34,
         "gender": "M",
-        "personal_goal": "Разобраться с резервным питанием",
         "skills": {"electronics": 2, "mechanics": 1, "driving": 1},
         "carried": ["Пауэрбанк", "Отвёртка", "Изолента"],
     },
@@ -81,7 +84,6 @@ _BOT_TEMPLATES: tuple[dict[str, Any], ...] = (
         "name": "Елена",
         "age": 26,
         "gender": "F",
-        "personal_goal": "Добраться до загородного дома",
         "skills": {"survival": 2, "crafting": 2, "medicine": 1},
         "carried": ["Термос", "Нож", "Спички"],
     },
@@ -132,10 +134,10 @@ def build_prologue(
     region: str,
 ) -> str:
     season_ru = {
-        "winter": "зимы",
-        "spring": "весны",
-        "summer": "лета",
-        "autumn": "осени",
+        "winter": "зима",
+        "spring": "весна",
+        "summer": "лето",
+        "autumn": "осень",
     }[season]
     return (
         f"Прошло четыре часа с момента, когда в один миг исчезли все люди в мире. "
@@ -204,14 +206,22 @@ class RoomManager:
         llm_client: StructuredLLMClient | None = None,
         rng: random.Random | None = None,
         countdown_seconds: float = DEFAULT_COUNTDOWN_SECONDS,
+        logs_dir: Path | None = None,
     ) -> None:
         self.db = db
         self._llm_client = llm_client
         self.rng = rng or random.Random()
         self.countdown_seconds = countdown_seconds
+        self.logs_dir = Path(logs_dir) if logs_dir is not None else (db.db_path.parent / "logs")
         self._locks: dict[str, asyncio.Lock] = {}
         self._connections: dict[str, list[WSConnection]] = {}
         self._countdown_tasks: dict[str, asyncio.Task[None]] = {}
+
+    async def _safe_save_log(self, room_code: str) -> None:
+        try:
+            await save_room_log(self.db, room_code, logs_dir=self.logs_dir)
+        except Exception as exc:  # noqa: BLE001 — never fail a turn over log export IO
+            logger.warning("Failed to auto-save room log for %s: %s", room_code, exc)
 
     def _get_lock(self, room_code: str) -> asyncio.Lock:
         lock = self._locks.get(room_code)
@@ -529,12 +539,15 @@ class RoomManager:
         *,
         start_datetime: str | None = None,
         region: str = "Томская область",
-        max_turns: int = 15,
+        target_years: int = 0,
+        target_months: int = 0,
+        target_days: int = 10,
         pvp_enabled: bool = True,
         room_code: str | None = None,
     ) -> GameState:
-        if not (1 <= max_turns <= 100):
-            raise InvalidActionError("max_turns must be in 1..100")
+        if target_years < 0 or target_months < 0 or target_days < 0:
+            raise InvalidActionError("target_years, target_months, target_days must be >= 0")
+        target_hours = compute_target_hours(target_years, target_months, target_days)
 
         if start_datetime and start_datetime.strip():
             try:
@@ -567,13 +580,18 @@ class RoomManager:
                 code = _generate_room_code(self.rng)
 
         clean_region = region.strip() or "Томская область"
+        log_filename = f"{datetime.now().strftime('%Y-%m-%d_%H-%M')}_{code}.txt"
         state = GameState(
             room_code=code,
             turn=0,
-            max_turns=max_turns,
             turn_version=0,
             phase="LOBBY",
             pvp_enabled=pvp_enabled,
+            target_years=target_years,
+            target_months=target_months,
+            target_days=target_days,
+            target_hours=target_hours,
+            log_filename=log_filename,
             prologue_text=build_prologue(
                 display_date=display_date,
                 season=season,
@@ -616,7 +634,6 @@ class RoomManager:
         name: str,
         age: int | None = None,
         gender: Gender | None = None,
-        personal_goal: str | None = None,
         skills: PlayerSkills | None = None,
         carried: list[str] | None = None,
         existing_token: str | None = None,
@@ -654,11 +671,6 @@ class RoomManager:
                 hp=100,
                 stress=35,
                 skills=skills or PlayerSkills(),
-                personal_goal=(
-                    personal_goal.strip()[:200]
-                    if personal_goal and personal_goal.strip()
-                    else None
-                ),
                 carried=clean_carried,
             )
             state.players.append(player)
@@ -676,7 +688,6 @@ class RoomManager:
         name: str | None = None,
         age: int | None = None,
         gender: Gender | None = None,
-        personal_goal: str | None = None,
         skills: PlayerSkills | None = None,
         carried: list[str] | None = None,
     ) -> tuple[Player, GameState]:
@@ -693,8 +704,6 @@ class RoomManager:
                 player.age = age
             if gender is not None:
                 player.gender = gender
-            if personal_goal is not None:
-                player.personal_goal = personal_goal.strip()[:200] or None
             if skills is not None:
                 player.skills = skills
             if carried is not None:
@@ -705,6 +714,35 @@ class RoomManager:
 
         await self.broadcast_state(code, state, epilogue)
         return player, state
+
+    async def leave_room(self, room_code: str, *, token: str) -> GameState:
+        """Remove player in LOBBY, or mark them AFK and unready in active phases."""
+        code = _normalize_code(room_code)
+        await self.cancel_countdown(code, broadcast=True)
+        async with self._get_lock(code):
+            state, epilogue = await self._require_room(code)
+            player = _find_player_by_token(state, token)
+
+            if state.phase == "LOBBY":
+                state.players = [p for p in state.players if p.id != player.id]
+                state.submissions = [s for s in state.submissions if s.player_id != player.id]
+                should_countdown = False
+            else:
+                player.is_afk = True
+                for idx, sub in enumerate(state.submissions):
+                    if sub.player_id == player.id:
+                        state.submissions[idx] = sub.model_copy(update={"is_ready": False})
+                        break
+                state.pending_rolls = None
+                should_countdown = bool(state.phase == "PLANNING" and all_active_ready(state))
+
+            state.turn_version += 1
+            await self.db.save_room(state, epilogue=epilogue)
+
+        await self.broadcast_state(code, state, epilogue)
+        if should_countdown:
+            await self.start_countdown(code)
+        return state
 
     async def start_game(self, room_code: str) -> GameState:
         code = _normalize_code(room_code)
@@ -1058,6 +1096,8 @@ class RoomManager:
             state.last_narrative = None
             state.last_player_notes = {}
             state.last_player_deltas = {}
+            state.last_random_event_tone = None
+            state.last_infra_changes = []
             state.turn_version += 1
             latest_version = state.turn_version
             await self.db.save_room(state, preserve_epilogue=False)
@@ -1121,7 +1161,9 @@ class RoomManager:
                 "narrator_prompt": result.narrator_payload,
                 "narrator_raw": result.narrator_result.raw_text,
                 "narrator_attempts": [a.model_dump() for a in result.narrator_result.attempts],
+                "pre_consumed": result.pre_consumed,
                 "pre_warnings": result.pre_warnings,
+                "infra_changes": [c.model_dump() for c in result.decay_result.infra_changes],
                 "patch_warnings": result.patch_report.warnings,
                 "applied_ops": result.patch_report.applied_ops,
                 "skipped_ops": result.patch_report.skipped_ops,
@@ -1138,20 +1180,27 @@ class RoomManager:
 
             epilogue_out: EpilogueOutput | None = None
             if final_state.phase == "EPILOGUE":
+                reason = final_state.epilogue_reason
+                can_sandbox = final_state.can_continue_sandbox
                 try:
                     final_state, ep_res = await run_epilogue(
                         final_state, self._get_llm_client()
                     )
+                    final_state.epilogue_reason = reason
+                    final_state.can_continue_sandbox = can_sandbox
                     epilogue_out = ep_res.parsed
                     latest_version += 1
                     final_state.turn_version = latest_version
                     await self.db.save_room(final_state, epilogue=epilogue_out)
                 except Exception as exc:  # noqa: BLE001
-                    await self.broadcast_error(
-                        code,
-                        f"Все игроки погибли, но генерация эпилога не удалась: {exc}",
+                    msg = (
+                        f"Цель выживания достигнута, но генерация эпилога не удалась: {exc}"
+                        if reason == "goal_reached"
+                        else f"Все игроки погибли, но генерация эпилога не удалась: {exc}"
                     )
+                    await self.broadcast_error(code, msg)
 
+            await self._safe_save_log(code)
             await self.broadcast_state(code, final_state, epilogue_out)
             return final_state, epilogue_out
 
@@ -1168,8 +1217,11 @@ class RoomManager:
 
             if all_players_dead(state):
                 state, ep_res = await run_epilogue(state, self._get_llm_client())
+                state.epilogue_reason = "all_dead"
+                state.can_continue_sandbox = False
                 state.turn_version += 1
                 await self.db.save_room(state, epilogue=ep_res.parsed)
+                await self._safe_save_log(code)
                 await self.broadcast_state(code, state, ep_res.parsed)
                 return state, ep_res.parsed
 
@@ -1184,6 +1236,8 @@ class RoomManager:
             state.last_narrative = None
             state.last_player_notes = {}
             state.last_player_deltas = {}
+            state.last_random_event_tone = None
+            state.last_infra_changes = []
             if step_hours is not None:
                 state.current_step_hours = step_hours
             state.phase = "PLANNING"
@@ -1192,6 +1246,45 @@ class RoomManager:
 
         await self.broadcast_state(code, state, None)
         return state, None
+
+    async def continue_sandbox(
+        self, room_code: str, *, step_hours: int | None = None
+    ) -> GameState:
+        """Continue surviving in sandbox mode after reaching target_hours."""
+        code = _normalize_code(room_code)
+        if step_hours is not None and step_hours not in ALLOWED_STEP_HOURS:
+            raise InvalidActionError(f"step_hours must be one of {ALLOWED_STEP_HOURS}")
+        async with self._get_lock(code):
+            state, _ = await self._require_room(code)
+            if state.phase != "EPILOGUE" or not state.can_continue_sandbox:
+                raise ConflictError(
+                    "Sandbox mode can only be started from EPILOGUE after reaching the survival goal"
+                )
+
+            if state.last_narrative is not None:
+                state.previous_summary = state.last_narrative.public_summary
+
+            state.sandbox_mode = True
+            state.epilogue_reason = None
+            state.can_continue_sandbox = False
+            state.squads = []
+            state.submissions = []
+            state.pending_rolls = None
+            state.last_public_rolls = []
+            state.last_secret_rolls = {}
+            state.last_narrative = None
+            state.last_player_notes = {}
+            state.last_player_deltas = {}
+            state.last_random_event_tone = None
+            state.last_infra_changes = []
+            if step_hours is not None:
+                state.current_step_hours = step_hours
+            state.phase = "PLANNING"
+            state.turn_version += 1
+            await self.db.save_room(state, preserve_epilogue=False)
+
+        await self.broadcast_state(code, state, None)
+        return state
 
     async def rollback_turn(self, room_code: str) -> GameState:
         code = _normalize_code(room_code)
@@ -1227,8 +1320,11 @@ class RoomManager:
             if state.phase == "LOBBY":
                 raise ConflictError("Cannot generate epilogue before game starts")
             final_state, ep_res = await run_epilogue(state, self._get_llm_client())
+            final_state.epilogue_reason = "manual"
+            final_state.can_continue_sandbox = False
             final_state.turn_version = state.turn_version + 1
             await self.db.save_room(final_state, epilogue=ep_res.parsed)
+            await self._safe_save_log(code)
 
         await self.broadcast_state(code, final_state, ep_res.parsed)
         return final_state, ep_res.parsed
@@ -1265,7 +1361,6 @@ class RoomManager:
                 hp=100,
                 stress=35,
                 skills=PlayerSkills(**tmpl["skills"]),
-                personal_goal=tmpl["personal_goal"],
                 carried=list(tmpl["carried"]),
             )
             state.players.append(bot)

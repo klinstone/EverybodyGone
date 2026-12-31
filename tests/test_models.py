@@ -9,11 +9,13 @@ from backend.config import _normalize_reasoning_effort
 from backend.models import (
     ArbiterOutput,
     EpilogueOutput,
+    FactItem,
     GameState,
     NarratorOutput,
     Player,
     PlayerSubmission,
     StrictModel,
+    compute_target_hours,
     to_strict_json_schema,
 )
 
@@ -65,10 +67,16 @@ def test_removed_fields_rejected_by_extra_forbid() -> None:
         GameState(room_code="ABC123", difficulty="hardcore")  # type: ignore[call-arg]
 
     with pytest.raises(ValidationError):
+        GameState(room_code="ABC123", max_turns=15)  # type: ignore[call-arg]
+
+    with pytest.raises(ValidationError):
         Player(id="p1", token="t1", name="Анна", location_id="loc_1", entity_type="dog")  # type: ignore[call-arg]
 
     with pytest.raises(ValidationError):
         Player(id="p1", token="t1", name="Анна", location_id="loc_1", traits=["Тихая"])  # type: ignore[call-arg]
+
+    with pytest.raises(ValidationError):
+        Player(id="p1", token="t1", name="Анна", location_id="loc_1", personal_goal="Выжить")  # type: ignore[call-arg]
 
     with pytest.raises(ValidationError):
         PlayerSubmission(player_id="p1", role_tag="Помогаю")  # type: ignore[call-arg]
@@ -80,6 +88,51 @@ def test_removed_fields_rejected_by_extra_forbid() -> None:
             next_turn_hook="Хук",
             extra_key="nope",  # type: ignore[call-arg]
         )
+
+
+def test_arbiter_facts_requires_at_least_one_item() -> None:
+    schema = to_strict_json_schema(ArbiterOutput)
+    assert schema["properties"]["facts"]["minItems"] == 1
+
+    with pytest.raises(ValidationError):
+        ArbiterOutput(
+            reasoning_brief="ok",
+            player_ops=[],
+            location_ops=[],
+            vehicle_ops=[],
+            threat_ops=[],
+            add_archives=[],
+            add_canon_facts=[],
+            environment=None,
+            facts=[],
+            player_notes=[],
+            chronicle_public_entry="",
+            secret_log_entries=[],
+            next_turn_hook_idea="",
+        )
+
+    valid = ArbiterOutput(
+        reasoning_brief="ok",
+        player_ops=[],
+        location_ops=[],
+        vehicle_ops=[],
+        threat_ops=[],
+        add_archives=[],
+        add_canon_facts=[],
+        environment=None,
+        facts=[FactItem(text="Тихий двор", visibility="public", visible_to_player_ids=[])],
+        player_notes=[],
+        chronicle_public_entry="",
+        secret_log_entries=[],
+        next_turn_hook_idea="",
+    )
+    assert len(valid.facts) == 1
+
+
+def test_compute_target_hours_minimum_24() -> None:
+    assert compute_target_hours(0, 0, 0) == 24
+    assert compute_target_hours(0, 0, 10) == 240
+    assert compute_target_hours(1, 2, 3) == 365 * 24 + 60 * 24 + 3 * 24
 
 
 def test_reasoning_effort_never_medium() -> None:

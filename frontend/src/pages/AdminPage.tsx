@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { adminDev, getAdminState, hostAction } from '../api';
 import { HeaderBar } from '../components/HeaderBar';
-import { PHASE_LABEL } from '../labels';
+import { EPILOGUE_REASON_LABEL, formatDaysFromHours, PHASE_LABEL } from '../labels';
 import type { AdminLLMAttempt, AdminStateView } from '../types';
 import { useRoomSocket } from '../useRoomSocket';
 
@@ -218,10 +218,44 @@ export function AdminPage() {
                       pending_rolls сохранены
                     </span>
                   )}
+                  {data.state.sandbox_mode && (
+                    <span className="badge border-sky-400/50 bg-sky-500/15 text-sky-100">
+                      sandbox_mode
+                    </span>
+                  )}
                   <span className="badge border-amberlamp/40 bg-amberlamp/10 text-amber-200">
                     {PHASE_LABEL[data.state.phase]} · Ход {data.state.turn} ·{' '}
-                    {data.state.elapsed_hours}ч
+                    {data.state.elapsed_hours}ч / {data.state.target_hours}ч
                   </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs font-mono">
+                <div className="panel px-3 py-2">
+                  <div className="text-mist">target_hours</div>
+                  <div className="text-slate-100">
+                    {data.state.target_hours} ч ({formatDaysFromHours(data.state.target_hours)})
+                  </div>
+                </div>
+                <div className="panel px-3 py-2">
+                  <div className="text-mist">sandbox_mode</div>
+                  <div className={data.state.sandbox_mode ? 'text-sky-200' : 'text-slate-300'}>
+                    {String(data.state.sandbox_mode)}
+                  </div>
+                </div>
+                <div className="panel px-3 py-2">
+                  <div className="text-mist">epilogue_reason</div>
+                  <div className="text-amber-200 truncate">
+                    {data.state.epilogue_reason
+                      ? `${data.state.epilogue_reason} (${EPILOGUE_REASON_LABEL[data.state.epilogue_reason]})`
+                      : 'null'}
+                  </div>
+                </div>
+                <div className="panel px-3 py-2">
+                  <div className="text-mist">log_filename</div>
+                  <div className="text-emerald-200 truncate" title={data.state.log_filename}>
+                    {data.state.log_filename || '—'}
+                  </div>
                 </div>
               </div>
 

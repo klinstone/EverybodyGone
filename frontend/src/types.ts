@@ -3,6 +3,8 @@ export type TimeOfDay = 'morning' | 'day' | 'evening' | 'night';
 export type GamePhase = 'LOBBY' | 'PLANNING' | 'RESOLVING' | 'REVIEW' | 'EPILOGUE';
 export type Gender = 'M' | 'F';
 export type PlayerStatus = 'active' | 'incapacitated' | 'dead';
+export type EpilogueReason = 'goal_reached' | 'all_dead' | 'manual';
+export type EventTone = 'positive' | 'negative' | 'atmospheric';
 export type ResourceLevel = 'empty' | 'critical' | 'low' | 'enough' | 'abundant';
 export type RollBand =
   | 'critical_fail'
@@ -50,7 +52,6 @@ export interface PublicPlayer {
   injuries: Injury[];
   skills: PlayerSkills;
   carried: string[];
-  personal_goal?: string | null;
   token?: string;
 }
 
@@ -78,6 +79,13 @@ export interface Vehicle {
   fuel_pct: number;
   condition: 'ok' | 'damaged' | 'broken';
   location_id: string;
+}
+
+export interface InfraChange {
+  field: string;
+  label: string;
+  before: string;
+  after: string;
 }
 
 export interface Infrastructure {
@@ -188,7 +196,13 @@ export interface SharedWorldView {
   room_code: string;
   turn: number;
   planning_turn: number;
-  max_turns: number;
+  target_years: number;
+  target_months: number;
+  target_days: number;
+  target_hours: number;
+  sandbox_mode: boolean;
+  epilogue_reason: EpilogueReason | null;
+  can_continue_sandbox: boolean;
   turn_version: number;
   phase: GamePhase;
   pvp_enabled: boolean;
@@ -214,6 +228,8 @@ export interface SharedWorldView {
   readiness: ReadinessEntry[];
   last_public_rolls: HostPublicRoll[];
   last_narrative: NarratorOutput | null;
+  last_random_event_tone: EventTone | null;
+  last_infra_changes: InfraChange[];
   epilogue: EpilogueOutput | null;
   canon_facts: string[];
   chronicle_recent: string[];
@@ -309,7 +325,14 @@ export interface AdminStateView {
     room_code: string;
     phase: GamePhase;
     turn: number;
-    max_turns: number;
+    target_years: number;
+    target_months: number;
+    target_days: number;
+    target_hours: number;
+    sandbox_mode: boolean;
+    epilogue_reason: EpilogueReason | null;
+    can_continue_sandbox: boolean;
+    log_filename: string;
     start_datetime: string;
     current_datetime: string;
     elapsed_hours: number;
@@ -340,6 +363,8 @@ export interface AdminStateView {
     last_narrative: NarratorOutput | null;
     last_player_notes: Record<string, string>;
     last_player_deltas: Record<string, PlayerTurnDelta>;
+    last_random_event_tone: EventTone | null;
+    last_infra_changes: InfraChange[];
   };
   epilogue: EpilogueOutput | null;
   turns: AdminTurnRecord[];
